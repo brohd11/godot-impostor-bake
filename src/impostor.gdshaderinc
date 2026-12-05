@@ -31,6 +31,11 @@ uniform float specular_value : hint_range(0.0, 1.0) = 0.2;
 // Per-instance switch distance (0 = off): closer instances collapse, so a MultiMesh whose range is
 // measured to its group centre still switches each tree exactly at its own distance.
 uniform float begin_distance = 0.0;
+// Per-instance visible range from INSTANCE_CUSTOM.xy (begin, end; distance from the main camera to
+// the instance pivot): for MultiMeshes with use_custom_data that pool instances from many cells, where
+// node visibility ranges no longer apply. end <= 0 = no end. Per node (instance uniform), so pooled
+// MultiMeshes share the species material: set_instance_shader_parameter("instance_range", 1.0).
+instance uniform float instance_range = 0.0;
 uniform float occlusion_strength : hint_range(0.0, 1.0) = 0.2;
 uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 0.8;
 uniform float backlight : hint_range(0.0, 1.0) = 0.5;
@@ -101,8 +106,18 @@ vec2 frame_uv(vec2 frame, vec3 p) {
 	return vec2(dot(p, b[0]), -dot(p, b[1])) / (2.0 * radius) + 0.5;
 }
 
+// Placement hook: a shader that defines FIELD_PLACEMENT(empty) before including this file builds each
+// instance's object -> world matrix itself (e.g. from a placement texture) instead of MODEL_MATRIX, and
+// must use render_mode skip_vertex_transform (VERTEX / NORMAL leave vertex() in view space). The macro
+// sets `empty` (bool) for instances with nothing to draw.
 void vertex() {
-	mat4 inv_model = inverse(MODEL_MATRIX);
+#ifdef FIELD_PLACEMENT
+	bool field_empty = false;
+	mat4 model = FIELD_PLACEMENT(field_empty);  // empty: collapsed below
+#else
+	mat4 model = MODEL_MATRIX;
+#endif
+	mat4 inv_model = inverse(model);
 	vec3 dir;
 	float cam_dist = 0.0;
 	bool ortho = PROJECTION_MATRIX[3][3] == 1.0;
@@ -120,10 +135,17 @@ void vertex() {
 		dir = length(h) > 1e-4 ? normalize(h) : vec3(0.0, 0.0, 1.0);
 	}
 	bool collapsed = false;
+#ifdef FIELD_PLACEMENT
+	collapsed = field_empty;
+#endif
 	if (begin_distance > 0.0) {
 		// main camera even in shadow passes: no shadows from impostors closer than the switch
-		vec3 pivot_world = (MODEL_MATRIX * vec4(pivot, 1.0)).xyz;
+		vec3 pivot_world = (model * vec4(pivot, 1.0)).xyz;
 		collapsed = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, pivot_world) < begin_distance;
+	}
+	if (instance_range > 0.5) {
+		float d = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, (model * vec4(pivot, 1.0)).xyz);
+		collapsed = collapsed || d < INSTANCE_CUSTOM.x || (INSTANCE_CUSTOM.y > 0.0 && d >= INSTANCE_CUSTOM.y);
 	}
 #ifdef SHADOW_CASTER
 	if (debug_mode == 3) collapsed = false;
@@ -148,7 +170,7 @@ void vertex() {
 		float k = cam_dist > radius * 1.05 ? (cam_dist - radius) / cam_dist : 0.05;
 		VERTEX = pivot + dir * radius + p * k;
 	}
-	mat4 mv = VIEW_MATRIX * MODEL_MATRIX;  // MODEL_MATRIX includes the instance here
+	mat4 mv = VIEW_MATRIX * model;  // MODEL_MATRIX includes the instance here
 	v_plane_view = (mv * vec4(pivot + p, 1.0)).xyz;
 	v_dir_view = (mv * vec4(dir * radius, 0.0)).xyz;
 	v_mv0 = mv[0].xyz;
@@ -157,6 +179,12 @@ void vertex() {
 	NORMAL = dir;
 	TANGENT = vb[0];
 	BINORMAL = vb[1];
+#ifdef FIELD_PLACEMENT
+	VERTEX = (mv * vec4(VERTEX, 1.0)).xyz;
+	NORMAL = normalize(mat3(mv) * NORMAL);
+	TANGENT = normalize(mat3(mv) * TANGENT);
+	BINORMAL = normalize(mat3(mv) * BINORMAL);
+#endif
 
 	float last = frames - 1.0;
 	vec2 g = clamp(octa_encode(dir) * last, vec2(0.0), vec2(last));
