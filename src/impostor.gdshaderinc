@@ -51,6 +51,12 @@ varying vec2 v_uv1;
 varying vec2 v_uv2;
 varying vec2 v_uv3;
 varying float v_open;
+// Optional far lighting: a shader that defines FAR_SUN(world_pos, view_dist) and FAR_AO(world_pos,
+// view_dist) before including this file gets its direct sunlight and AO scaled by them (e.g. a baked
+// sun-visibility mask past the real shadow distance, cloud shadows).
+#if defined(FAR_SUN) && !defined(SHADOW_CASTER)
+varying float v_far_sun;
+#endif
 // View-space quantities from vertex(): in fragment(), MODEL_MATRIX is the MultiMeshInstance's own
 // transform, not the instance's, so all object -> view work happens here.
 varying vec3 v_plane_view;     // the quad point on the plane through the pivot, view space
@@ -242,6 +248,12 @@ void fragment() {
 	LIGHT_VERTEX = debug_mode == 1 ? VERTEX : pos_view;
 	vec3 n = frame_normal(v_f1, n1) * v_w.x + frame_normal(v_f2, n2) * v_w.y + frame_normal(v_f3, n3) * v_w.z;
 	AO = mix(1.0, da.y, occlusion_strength);
+#ifdef FAR_SUN
+	vec3 far_world = (INV_VIEW_MATRIX * vec4(pos_view, 1.0)).xyz;
+	float far_dist = length(pos_view);
+	v_far_sun = FAR_SUN(far_world, far_dist);
+	AO *= FAR_AO(far_world, far_dist);
+#endif
 	v_open = da.y;
 	NORMAL = normalize(mat3(v_mv0, v_mv1, v_mv2) * n);
 	ROUGHNESS = roughness_value;
@@ -254,6 +266,10 @@ void light() {
 	float ndl = dot(NORMAL, LIGHT);
 	float direct = max(ndl, 0.0) * mix(1.0, v_open, occlusion_light_affect);
 	float through = max(-ndl, 0.0) * backlight * v_open;
-	DIFFUSE_LIGHT += (direct + through) * ATTENUATION * LIGHT_COLOR / PI;
+	float far_k = 1.0;
+#ifdef FAR_SUN
+	far_k = LIGHT_IS_DIRECTIONAL ? v_far_sun : 1.0;
+#endif
+	DIFFUSE_LIGHT += (direct + through) * ATTENUATION * far_k * LIGHT_COLOR / PI;
 }
 #endif
