@@ -118,6 +118,10 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 		views[0].add_child(mi)
 		instances.append(mi)
 	tree.root.add_child(holder)
+	# Vertex-animated materials (foliage wind) must hold still, or the albedo and normal passes
+	# (real material vs. override shader) disagree. Projects with a wind_strength global get it
+	# zeroed for the capture.
+	var calm := _calm_wind()
 
 	var albedo := await _pass(views, frames, frame_px)
 	var sh := Shader.new()
@@ -144,16 +148,49 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 		occlusion = await _pass(views, frames, frame_px)
 	tree.root.remove_child(holder)
 	holder.free()
+	_restore_wind(calm)
 	# The normal atlas keeps its own coverage here (needed to un-premultiply it); the baker copies
 	# the albedo coverage over it afterwards (copy_alpha).
 	return {"albedo": albedo, "normal": normal, "occlusion": occlusion, "pivot": pivot, "radius": radius}
 
 
+const WIND_GLOBAL := &"wind_strength"
+
+
+## Sets the wind_strength shader global to 0 if the project has one; returns the value to restore
+## (or null). The project value is used (global_shader_parameter_get is editor-only).
+static func _calm_wind() -> Variant:
+	var key := "shader_globals/" + WIND_GLOBAL
+	if not ProjectSettings.has_setting(key):
+		return null
+	var old: Variant = (ProjectSettings.get_setting(key) as Dictionary).get("value", 0.0)
+	RenderingServer.global_shader_parameter_set(WIND_GLOBAL, 0.0)
+	return old
+
+
+static func _restore_wind(old: Variant) -> void:
+	if old != null:
+		RenderingServer.global_shader_parameter_set(WIND_GLOBAL, old)
+
+
 ## Normal-pass material mirroring the source's alpha cutout (BaseMaterial3D: scissor, hash, blend
-## and depth pre-pass all cut at their threshold / 0.5). Shader materials have no known alpha: no cutout.
+## and depth pre-pass all cut at their threshold / 0.5). Shader materials cut out when they follow
+## the naming convention: a texture uniform albedo_texture (alpha) and a float alpha_scissor_threshold;
+## other shader materials have no known alpha: no cutout.
 static func _normal_material(sh: Shader, src: Material) -> ShaderMaterial:
 	var m := ShaderMaterial.new()
 	m.shader = sh
+	var smat := src as ShaderMaterial
+	if smat != null and smat.shader != null:
+		var names := {}
+		for u in smat.shader.get_shader_uniform_list():
+			names[StringName(u.name)] = true
+		var tex = smat.get_shader_parameter(&"albedo_texture") if names.has(&"albedo_texture") else null
+		if tex is Texture2D and names.has(&"alpha_scissor_threshold"):
+			m.set_shader_parameter("use_cutout", true)
+			m.set_shader_parameter("cutout", float(smat.get_shader_parameter(&"alpha_scissor_threshold")))
+			m.set_shader_parameter("alpha_tex", tex)
+		return m
 	var b := src as BaseMaterial3D
 	if b == null or b.transparency == BaseMaterial3D.TRANSPARENCY_DISABLED:
 		return m
