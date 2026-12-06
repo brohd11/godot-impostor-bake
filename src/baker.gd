@@ -31,8 +31,10 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	var occ := {}
 	if opts.occlusion:
 		occ = {"res": opts.occlusion_res, "dirs": opts.occlusion_dirs, "extinction": opts.occlusion_extinction}
+	var matched := material_response(parts)
 	var cap_opts := {"supersample": clampi(opts.capture_supersample, 1, 2), "mip_bias": opts.capture_mip_bias,
-		"materials": opts.capture_materials, "normal_spherify": opts.normal_spherify}
+		"materials": opts.capture_materials, "normal_spherify": opts.normal_spherify,
+		"backlight": matched.get("backlight_color", Color.BLACK) if opts.match_material else opts.backlight_color}
 	var cap: Dictionary = await Capture.capture(parts, opts.frames, opts.frame_px, opts.hemi, occ, cap_opts)
 	t["capture"] = Time.get_ticks_msec() - t0
 	r.stats["time_ms"] = t
@@ -42,13 +44,11 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	t0 = Time.get_ticks_msec()
 	r.albedo = await Dilate.dilate(cap.albedo, opts.dilate_px)
 	r.normal = await Dilate.dilate(cap.normal, opts.dilate_px)
-	# Normal atlas: RG = view-space normal xy, B = depth, A = occlusion (1 = open). Coverage lives in
-	# the albedo alpha.
-	if cap.occlusion != null:
-		var occ_img: Image = await Dilate.dilate(cap.occlusion, opts.dilate_px)
-		Capture.copy_alpha(occ_img, r.normal, 0)
-	else:
-		_set_alpha(r.normal, 255)
+	# Normal atlas: RG = view-space normal xy, B = depth, A = translucency (share of the back light).
+	# Coverage lives in the albedo alpha.
+	var tr_img: Image = await Dilate.dilate(cap.translucency, opts.dilate_px)
+	Capture.copy_alpha(tr_img, r.normal, 0)
+	r.stats["hooked_materials"] = cap.hooked
 	t["dilate"] = Time.get_ticks_msec() - t0
 	r.pivot = cap.pivot
 	r.radius = cap.radius
@@ -68,6 +68,12 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	mat.set_shader_parameter("hemi", opts.hemi)
 	mat.set_shader_parameter("pivot", r.pivot)
 	mat.set_shader_parameter("radius", r.radius)
+	var vol: Dictionary = cap.volume
+	mat.set_shader_parameter("use_volume", not vol.is_empty())
+	if not vol.is_empty():
+		mat.set_shader_parameter("volume", vol.tex)
+		mat.set_shader_parameter("density_max", vol.sigma_max)
+		r.volume = vol.tex
 	t["compress"] = Time.get_ticks_msec() - t0
 	# Surface 0 draws in camera passes; surface 1 (cast_shadows) only in shadow passes, writing the
 	# baked depth. Each shader collapses its quad in the other kind of pass.
@@ -78,6 +84,7 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	if opts.cast_shadows:
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, quad_arrays)
 		mesh.surface_set_material(1, mat.duplicate())
+	mesh.set_meta(&"impostor_material", matched)
 	apply_material(mesh, opts)
 	# Lets runtime code recognise impostors whatever shader (override) they use.
 	mesh.set_meta(&"impostor_bake", true)
@@ -100,16 +107,66 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 			mat.shader = opts.shadow_shader if opts.shadow_shader != null else SHADOW_SHADER
 		else:
 			mat.shader = opts.shader if opts.shader != null else SHADER
+		var rough: float = opts.roughness
+		var spec: float = opts.specular
+		var back: Color = opts.backlight_color
+		var matched: Dictionary = mesh.get_meta(&"impostor_material", {})
+		if opts.match_material:
+			rough = matched.get("roughness", rough)
+			spec = matched.get("specular", spec)
+			back = matched.get("backlight_color", back)
+		var back_lin: Color = back.srgb_to_linear() * float(opts.backlight)
 		mat.set_shader_parameter("alpha_scissor", opts.alpha_scissor)
-		mat.set_shader_parameter("roughness_value", opts.roughness)
-		mat.set_shader_parameter("specular_value", opts.specular)
+		mat.set_shader_parameter("roughness_value", clampf(rough + float(opts.specular_spread), 0.0, 1.0))
+		mat.set_shader_parameter("specular_value", clampf(spec * float(opts.specular_gain), 0.0, 1.0))
+		mat.set_shader_parameter("backlight_color", Vector3(back_lin.r, back_lin.g, back_lin.b))
+		mat.set_shader_parameter("diffuse_burley", opts.diffuse_burley)
+		mat.set_shader_parameter("self_shadow_steps", opts.self_shadow_steps)
+		mat.set_shader_parameter("direct_specular", opts.direct_specular)
 		mat.set_shader_parameter("begin_distance", opts.begin_distance)
 		mat.set_shader_parameter("occlusion_strength", opts.occlusion_strength if opts.occlusion else 0.0)
 		mat.set_shader_parameter("occlusion_light_affect", opts.occlusion_light_affect if opts.occlusion else 0.0)
-		mat.set_shader_parameter("backlight", opts.backlight)
 		mat.set_shader_parameter("albedo_tint", opts.albedo_tint)
 		for k in opts.shader_params:
 			mat.set_shader_parameter(StringName(k), opts.shader_params[k])
+
+
+## Light response of the source: {backlight_color (sRGB), roughness, specular}, each only when the
+## material has it. From the cutout (foliage) material with the most triangles, else the largest one:
+## foliage sets the crown's look. BaseMaterial3D properties, or ShaderMaterial uniforms of those names.
+static func material_response(parts: Array) -> Dictionary:
+	var best: Material = null
+	var best_score := -1
+	for p in parts:
+		var mesh := p.mesh as Mesh
+		var mats: Array = p.get("surface_materials", [])
+		for s in mesh.get_surface_count():
+			var m: Material = p.get("material_override")
+			if m == null and s < mats.size():
+				m = mats[s]
+			if m == null:
+				m = mesh.surface_get_material(s)
+			if m == null:
+				continue
+			var tris := 0
+			if mesh is ArrayMesh:
+				var idx := (mesh as ArrayMesh).surface_get_array_index_len(s)
+				tris = (idx if idx > 0 else (mesh as ArrayMesh).surface_get_array_len(s)) / 3
+			var score := tris + (1 << 30 if _is_cutout(m) else 0)
+			if score > best_score:
+				best_score = score
+				best = m
+	return Capture.material_props(best) if best != null else {}
+
+
+static func _is_cutout(m: Material) -> bool:
+	if m is BaseMaterial3D:
+		return (m as BaseMaterial3D).transparency != BaseMaterial3D.TRANSPARENCY_DISABLED
+	if m is ShaderMaterial and (m as ShaderMaterial).shader != null:
+		for u in (m as ShaderMaterial).shader.get_shader_uniform_list():
+			if str(u.name) == "alpha_scissor_threshold":
+				return true
+	return false
 
 
 ## Scales each mip level's alpha so the fraction of texels at or above the cutout threshold

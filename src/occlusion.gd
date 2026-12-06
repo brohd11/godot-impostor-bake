@@ -11,7 +11,80 @@ extends RefCounted
 const FALLBACK_RES := 16
 
 
-## Returns {tex: ImageTexture3D, origin: Vector3, extent: float, res: int, native: bool}.
+## Runtime self-shadowing volume over the bake sphere (RG8 3D texture): R = leaf / bark density
+## (extinction per bake radius, divided by sigma_max), G = openness (Occlusion.field: mean transmittance
+## toward the sky, the AO term). The impostor shader marches R toward each light from the texel's point.
+## Triangle area is splatted (sub-sampled over large triangles) and blurred once (3x3x3), so cards
+## larger than a voxel spread over the voxels they cross.
+## Returns {tex: ImageTexture3D, sigma_max: float, origin, extent, res, native}.
+static func density_volume(parts: Array, pivot: Vector3, radius: float, res: int, dir_count: int, extinction: float) -> Dictionary:
+	var f := field(parts, pivot, radius, res, dir_count, extinction)
+	res = f.res
+	var origin := pivot - Vector3.ONE * radius
+	var size := radius * 2.0 / res
+	var n := res * res * res
+	var area := PackedFloat32Array()
+	area.resize(n)
+	var inv := 1.0 / size
+	for p in parts:
+		var xf: Transform3D = p.xform
+		var faces := (p.mesh as Mesh).get_faces()
+		for t in range(0, faces.size(), 3):
+			var a := xf * faces[t]
+			var b := xf * faces[t + 1]
+			var c := xf * faces[t + 2]
+			var tri := 0.5 * (b - a).cross(c - a).length()
+			var k := clampi(int(ceil(maxf((b - a).length(), (c - a).length()) * inv * 2.0)), 1, 8)
+			var share := tri / float(k * (k + 1) / 2)
+			for u in k:
+				for v in k - u:
+					var q := ((a + (b - a) * ((u + 0.33) / k) + (c - a) * ((v + 0.33) / k)) - origin) * inv
+					var x := int(q.x)
+					var y := int(q.y)
+					var z := int(q.z)
+					if x >= 0 and y >= 0 and z >= 0 and x < res and y < res and z < res:
+						area[x + y * res + z * res * res] += share
+	# sigma (per metre) = 0.5 * extinction * area / volume (two-sided leaves at random angles block
+	# half their area); then per bake radius
+	var k_sigma := 0.5 * extinction * inv * inv * inv * radius
+	var sig := PackedFloat32Array()
+	sig.resize(n)
+	var smax := 1e-6
+	for z in res:
+		for y in res:
+			for x in res:
+				var sum := 0.0
+				var w := 0.0
+				for dz in range(-1, 2):
+					for dy in range(-1, 2):
+						for dx in range(-1, 2):
+							var xx := x + dx
+							var yy := y + dy
+							var zz := z + dz
+							if xx < 0 or yy < 0 or zz < 0 or xx >= res or yy >= res or zz >= res:
+								continue
+							var ww := 1.0 if (dx == 0 and dy == 0 and dz == 0) else 0.5 / (absi(dx) + absi(dy) + absi(dz))
+							sum += area[xx + yy * res + zz * res * res] * ww
+							w += ww
+				var v := sum / w * k_sigma
+				sig[x + y * res + z * res * res] = v
+				smax = maxf(smax, v)
+	var open: PackedFloat32Array = f.values
+	var slices: Array[Image] = []
+	for z in res:
+		var bytes := PackedByteArray()
+		bytes.resize(res * res * 2)
+		var o := z * res * res
+		for i in res * res:
+			bytes[i * 2] = clampi(int(sig[o + i] / smax * 255.0 + 0.5), 0, 255)
+			bytes[i * 2 + 1] = clampi(int(open[o + i] * 255.0 + 0.5), 0, 255)
+		slices.append(Image.create_from_data(res, res, false, Image.FORMAT_RG8, bytes))
+	var tex := ImageTexture3D.new()
+	tex.create(Image.FORMAT_RG8, res, res, res, false, slices)
+	return {"tex": tex, "images": slices, "sigma_max": smax, "origin": origin, "extent": radius * 2.0, "res": res, "native": f.native}
+
+
+## Returns {tex: ImageTexture3D, values: PackedFloat32Array, origin: Vector3, extent: float, res: int, native: bool}.
 static func field(parts: Array, pivot: Vector3, radius: float, res: int, dir_count: int, extinction: float) -> Dictionary:
 	var native := ClassDB.class_exists("GeomNative")
 	if not native:
@@ -36,7 +109,7 @@ static func field(parts: Array, pivot: Vector3, radius: float, res: int, dir_cou
 		slices.append(Image.create_from_data(res, res, false, Image.FORMAT_R8, bytes))
 	var tex := ImageTexture3D.new()
 	tex.create(Image.FORMAT_R8, res, res, res, false, slices)
-	return {"tex": tex, "origin": origin, "extent": radius * 2.0, "res": res, "native": native}
+	return {"tex": tex, "values": values, "origin": origin, "extent": radius * 2.0, "res": res, "native": native}
 
 
 ## Fibonacci-sphere directions with y > -0.25.

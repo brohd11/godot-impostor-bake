@@ -21,26 +21,47 @@ var begin_distance := 0.0
 ## Rescale mip alpha so each level keeps the full-resolution cutout coverage (otherwise distant
 ## impostors turn into solid blobs as averaged alpha crosses the threshold).
 var preserve_coverage := true
-## Self-occlusion (occlusion.gd): baked into the normal atlas alpha, applied as AO.
+## Self-shadowing volume (occlusion.gd density_volume): leaf density + openness over the bake sphere
+## (RG8 3D texture, res^3 * 2 bytes). The shader marches it toward each light for the crown's self-shadow
+## (occlusion_light_affect) and takes AO from the openness (occlusion_strength), without shadow maps.
 var occlusion := true
-## Occlusion grid resolution over the bake sphere, sky directions, and how strongly leaf area blocks.
-var occlusion_res := 48
+## Volume resolution over the bake sphere, sky directions, and how strongly leaf area blocks.
+var occlusion_res := 32
 var occlusion_dirs := 32
 var occlusion_extinction := 1.0
-## 0..1: how much of the occlusion reaches ambient light (AO).
+## 0..1: how much of the openness reaches ambient light (AO).
 var occlusion_strength := 0.2
-## 0..1: how much it also darkens direct light (AO_LIGHT_AFFECT): the crown shadowing itself.
+## 0..1: how much the marched transmittance toward each light darkens it: the crown shadowing itself. With
+## cast_shadows the impostor also receives its own shadow-map shadow; use a lower value then.
 var occlusion_light_affect := 0.8
-## Light let through from behind (BACKLIGHT = albedo * backlight * openness): leaves and needles
-## lit from behind. 0 = off.
-var backlight := 0.5
+## March steps toward the light per pixel (runtime, 3D texture taps). 0 = no self-shadow.
+var self_shadow_steps := 6
+## Light let through from behind, as the source material's BACKLIGHT (sRGB colour, like the material
+## property): Godot adds backlight_color * (1/PI - diffuse) per light, so foliage with a white backlight
+## is lit from every side. Taken from the source material when match_material finds one.
+var backlight_color := Color(0.5, 0.5, 0.5)
+## Multiplies backlight_color (matched or not). 0 = off.
+var backlight := 1.0
+## Diffuse model of light(): Burley (Godot's default diffuse_burley) or Lambert.
+var diffuse_burley := true
+## GGX sun specular in light() (roughness / specular below).
+var direct_specular := true
+## Added to the (matched) roughness, and multiplying the specular, for the sun specular: an impostor
+## texel's single smooth normal stands for many noisy card normals, whose highlights spread wider and
+## brighter (strong forward scatter against the sun). Measured on crossed-card oaks: +0.2, x1.65.
+var specular_spread := 0.2
+var specular_gain := 1.65
+## Copy backlight_color, roughness and specular from the source material (the cutout / foliage
+## material with the most triangles, else the largest): BaseMaterial3D properties or ShaderMaterial
+## uniforms named backlight_color, roughness, specular. Stored on the mesh, re-applied by apply_material.
+var match_material := true
 ## Add the shadow-caster surface (per-pixel depth in shadow passes). The instance still needs
 ## cast_shadow on; without this surface an impostor casts nothing.
 var cast_shadows := false
 ## Material response of the impostor surface.
 var roughness := 0.9
 var specular := 0.2
-## Multiplies the atlas colour in the runtime shader (brightness / hue correction, no recapture).
+## Multiplies the atlas colour in the runtime shader, linear (brightness / hue correction, no recapture).
 var albedo_tint := Color.WHITE
 
 ## 3D render scale of the capture (1 or 2, on top of 4x MSAA): sub-texel detail (leaf cards far
@@ -71,7 +92,8 @@ func atlas_size() -> int:
 
 ## Keys that only change the runtime material (re-applied by Baker.apply_material, no recapture).
 const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "roughness", "specular", "begin_distance", "occlusion_strength",
-	"occlusion_light_affect", "backlight", "albedo_tint", "shader", "shadow_shader", "shader_params"]
+	"occlusion_light_affect", "self_shadow_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "direct_specular", "match_material",
+	"albedo_tint", "shader", "shadow_shader", "shader_params"]
 
 
 static func from_dict(d: Dictionary) -> RefCounted:
@@ -93,7 +115,10 @@ func to_dict() -> Dictionary:
 		"specular": specular, "begin_distance": begin_distance, "preserve_coverage": preserve_coverage,
 		"occlusion": occlusion, "occlusion_res": occlusion_res, "occlusion_dirs": occlusion_dirs,
 		"occlusion_extinction": occlusion_extinction, "occlusion_strength": occlusion_strength,
-		"occlusion_light_affect": occlusion_light_affect, "backlight": backlight, "cast_shadows": cast_shadows,
+		"occlusion_light_affect": occlusion_light_affect, "self_shadow_steps": self_shadow_steps, "backlight": backlight, "backlight_color": backlight_color,
+		"diffuse_burley": diffuse_burley, "direct_specular": direct_specular, "specular_spread": specular_spread,
+		"specular_gain": specular_gain, "match_material": match_material,
+		"cast_shadows": cast_shadows,
 		"albedo_tint": albedo_tint, "capture_supersample": capture_supersample, "capture_mip_bias": capture_mip_bias,
 		"normal_spherify": normal_spherify, "capture_materials": capture_materials, "shader": shader, "shadow_shader": shadow_shader,
 		"shader_params": shader_params}

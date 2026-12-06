@@ -2,11 +2,14 @@ extends RefCounted
 #! namespace ImpostorBake class Capture
 ## Renders every octahedral view of a group of parts at once: frames x frames small SubViewports
 ## share one World3D, each with an orthographic camera on its frame direction, so a pass costs a
-## single rendered frame. Pass 1 uses the real materials (cutout foliage keeps its alpha) under
-## white ambient with a linear tonemap, so colour = albedo; pass 2 writes the normal in the frame's
-## view space (RG; z is positive for visible surfaces) and the depth toward the frame camera (B,
-## pivot-relative, in radius units mapped to 0..1) through an override shader; pass 3 (optional) writes the self-occlusion field sampled at each
-## visible point (see occlusion.gd). Coroutine (awaits rendered frames); needs a renderer.
+## single rendered frame. Pass 1 = colour, pass 2 = normal in the frame's view space (RG, octahedral:
+## card foliage keeps normals facing away from the camera) + depth toward the frame camera (B, pivot-relative, radius units mapped to 0..1),
+## pass 3 = translucency (R: back-light strength relative to the impostor's backlight colour).
+## Materials using capture_hook.gdshaderinc are drawn through their own shader in every pass (exact
+## cutout, normals, back light). Others: pass 1 renders the real material under white ambient with a linear
+## tonemap (colour = albedo), passes 2 and 3 use an override shader that mirrors the alpha cutout, with
+## the translucency taken per material (BaseMaterial3D backlight, or a backlight_color uniform).
+## The occlusion option builds the self-shadowing volume (occlusion.gd density_volume) instead of a pass. Coroutine (awaits rendered frames); needs a renderer.
 
 const Octa = preload("octa.gd")
 const Occlusion = preload("occlusion.gd")
@@ -23,18 +26,23 @@ uniform float base_alpha = 1.0;
 uniform bool use_vertex_alpha = false;
 uniform vec3 uv1_scale = vec3(1.0);
 uniform vec3 uv1_offset = vec3(0.0);
-// 0 = view-space normal xy + depth, 1 = occlusion (grey)
+// 0 = view-space normal xy + depth, 1 = translucency (grey)
 uniform int mode = 0;
 uniform vec3 pivot = vec3(0.0);
 uniform float radius = 1.0;
-uniform sampler3D occ_tex : filter_linear, repeat_disable;
-uniform vec3 occ_origin = vec3(0.0);
-uniform float occ_extent = 1.0;
+uniform float translucency = 1.0;
 // Cutout (card) surfaces: bend normals toward "out of the crown" (0..1), both faces alike, so crossed
 // cards shade like a crown instead of noise (card shaders often do this in their own vertex()).
 uniform float spherify = 0.0;
 vec3 to_linear(vec3 c) {
 	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+// Octahedral normal encoding (full sphere in two channels: card foliage shows normals facing away too).
+vec2 oct_enc(vec3 n) {
+	n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+	vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+	vec2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * s;
+	return e * 0.5 + 0.5;
 }
 void vertex() {
 	UV = UV * uv1_scale.xy + uv1_offset.xy;
@@ -61,9 +69,9 @@ void fragment() {
 		n = -n;  // Godot flips back-face normals; a bent card keeps the crown normal on both sides
 	}
 	float depth = dot(p - pivot, INV_VIEW_MATRIX[2].xyz) / radius;  // + toward the camera
-	vec3 v = vec3(n.xy * 0.5 + 0.5, clamp(depth * 0.5 + 0.5, 0.0, 1.0));
+	vec3 v = vec3(oct_enc(n), clamp(depth * 0.5 + 0.5, 0.0, 1.0));
 	if (mode == 1) {
-		v = vec3(texture(occ_tex, (p - occ_origin) / occ_extent).r);
+		v = vec3(translucency);
 	}
 	ALBEDO = to_linear(v);
 }
@@ -71,11 +79,14 @@ void fragment() {
 
 
 ## parts: [{mesh, xform, material_override?, surface_materials?}] in object space.
-## occ: {res, dirs, extinction} to also capture the occlusion field ({} = skip).
+## occ: {res, dirs, extinction} to also build the self-shadowing volume ({} = skip).
 ## cap: {supersample: 1|2 (3D render scale; the renderer filters down in linear HDR, like the MSAA
 ## resolve, so the coverage-premultiplied colour stays exact), mip_bias: float
-## (viewport texture mipmap bias), materials: {source Material: capture Material}, normal_spherify: 0..1}.
-## Returns {albedo: Image, normal: Image (view-space normal xy, depth), occlusion: Image? (RGBA8 atlases), pivot, radius} or {error}.
+## (viewport texture mipmap bias), materials: {source Material: capture Material}, normal_spherify: 0..1,
+## backlight: sRGB Color the runtime uses (translucency 1 = that strength; black = every texel 1)}.
+## Returns {albedo: Image, normal: Image (view-space normal xy, depth), translucency: Image (R) (RGBA8 atlases),
+## volume: Dictionary? (Occlusion.density_volume), hooked: int (surfaces captured through their shader), pivot, radius}
+## or {error}.
 static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ := {}, cap := {}) -> Dictionary:
 	if DisplayServer.get_name() == "headless":
 		return {"error": "no renderer (headless)"}
@@ -153,36 +164,109 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 	# zeroed for the capture.
 	var calm := _calm_wind()
 
-	var albedo := await _pass(views, frames, frame_px)
+	var back_ref := Color(cap.get("backlight", Color.BLACK)).srgb_to_linear().get_luminance()
+	# Hooked materials: one copy per source, switched per pass. Others: the source in pass 1, the
+	# override shader in passes 2 and 3.
 	var sh := Shader.new()
 	sh.code = NORMAL_SHADER
-	var cache := {}
+	var hooked := {}
+	var overrides := {}
+	var sources := []  # per instance: [Material per surface]
 	for mi in instances:
+		var list := []
 		for s in mi.mesh.get_surface_count():
 			var src: Material = mi.get_active_material(s)
-			if not cache.has(src):
-				cache[src] = _normal_material(sh, src)
-				cache[src].set_shader_parameter("pivot", pivot)
-				cache[src].set_shader_parameter("spherify", float(cap.get("normal_spherify", 0.0)))
-				cache[src].set_shader_parameter("radius", radius)
-			mi.set_surface_override_material(s, cache[src])
+			list.append(src)
+			if src == null or hooked.has(src) or overrides.has(src):
+				continue
+			if has_hook(src):
+				var h := (src as ShaderMaterial).duplicate() as ShaderMaterial
+				h.set_shader_parameter("impostor_pivot", pivot)
+				h.set_shader_parameter("impostor_radius", radius)
+				h.set_shader_parameter("impostor_backlight_ref", back_ref if back_ref > 1e-4 else -1.0)
+				hooked[src] = h
+			else:
+				var m := _normal_material(sh, src)
+				m.set_shader_parameter("pivot", pivot)
+				m.set_shader_parameter("spherify", float(cap.get("normal_spherify", 0.0)))
+				m.set_shader_parameter("radius", radius)
+				var b = material_props(src).get("backlight_color")
+				var t := 1.0
+				if back_ref > 1e-4:
+					t = clampf((b as Color).srgb_to_linear().get_luminance() / back_ref, 0.0, 1.0) if b is Color else 0.0
+				m.set_shader_parameter("translucency", t)
+				overrides[src] = m
+		sources.append(list)
 		mi.material_override = null
-	var normal := await _pass(views, frames, frame_px)
-	var occlusion: Image = null
+	var albedo := await _run_pass(instances, sources, hooked, overrides, 1, frames, frame_px, views)
+	var normal := await _run_pass(instances, sources, hooked, overrides, 2, frames, frame_px, views)
+	var translucency := await _run_pass(instances, sources, hooked, overrides, 3, frames, frame_px, views)
+	var volume := {}
 	if not occ.is_empty():
-		var f := Occlusion.field(parts, pivot, radius, int(occ.get("res", 48)), int(occ.get("dirs", 32)), float(occ.get("extinction", 1.0)))
-		for m: ShaderMaterial in cache.values():
-			m.set_shader_parameter("mode", 1)
-			m.set_shader_parameter("occ_tex", f.tex)
-			m.set_shader_parameter("occ_origin", f.origin)
-			m.set_shader_parameter("occ_extent", f.extent)
-		occlusion = await _pass(views, frames, frame_px)
+		volume = Occlusion.density_volume(parts, pivot, radius, int(occ.get("res", 32)), int(occ.get("dirs", 32)), float(occ.get("extinction", 1.0)))
 	tree.root.remove_child(holder)
 	holder.free()
 	_restore_wind(calm)
-	# The normal atlas keeps its own coverage here (needed to un-premultiply it); the baker copies
-	# the albedo coverage over it afterwards (copy_alpha).
-	return {"albedo": albedo, "normal": normal, "occlusion": occlusion, "pivot": pivot, "radius": radius}
+	# The normal atlas keeps its own coverage here (needed to un-premultiply it); the baker puts the
+	# translucency into its alpha afterwards (copy_alpha).
+	return {"albedo": albedo, "normal": normal, "translucency": translucency, "volume": volume,
+		"hooked": hooked.size(), "pivot": pivot, "radius": radius}
+
+
+## Whether a material is drawn through its own shader in the capture (capture_hook.gdshaderinc).
+static func has_hook(m: Material) -> bool:
+	var sm := m as ShaderMaterial
+	if sm == null or sm.shader == null:
+		return false
+	for u in sm.shader.get_shader_uniform_list():
+		if str(u.name) == "impostor_capture_mode":
+			return true
+	return false
+
+
+## Light response of one material: {backlight_color (sRGB), roughness, specular}, each only when known.
+## BaseMaterial3D properties, or ShaderMaterial uniforms of those names.
+static func material_props(m: Material) -> Dictionary:
+	var out := {}
+	if m is BaseMaterial3D:
+		var b := m as BaseMaterial3D
+		out["backlight_color"] = b.backlight if b.backlight_enabled else Color.BLACK
+		out["roughness"] = b.roughness
+		out["specular"] = b.metallic_specular
+	elif m is ShaderMaterial and (m as ShaderMaterial).shader != null:
+		var sm := m as ShaderMaterial
+		for u in sm.shader.get_shader_uniform_list():
+			var key := str(u.name)
+			if not key in ["backlight_color", "roughness", "specular"]:
+				continue
+			var v = sm.get_shader_parameter(key)
+			if v == null:
+				v = RenderingServer.shader_get_parameter_default(sm.shader.get_rid(), key)
+			if key == "backlight_color" and v is Color:
+				out[key] = v
+			elif key != "backlight_color" and (v is float or v is int):
+				out[key] = float(v)
+	return out
+
+
+## Pass `mode` (1 colour, 2 normal + depth, 3 translucency) over every instance.
+static func _run_pass(instances: Array[MeshInstance3D], sources: Array, hooked: Dictionary, overrides: Dictionary,
+		mode: int, frames: int, frame_px: int, views: Array[SubViewport]) -> Image:
+	for h: ShaderMaterial in hooked.values():
+		h.set_shader_parameter("impostor_capture_mode", mode)
+	for m: ShaderMaterial in overrides.values():
+		m.set_shader_parameter("mode", mode - 2)
+	for i in instances.size():
+		var mi := instances[i]
+		for s in mi.mesh.get_surface_count():
+			var src: Material = sources[i][s]
+			if src == null:
+				continue
+			if hooked.has(src):
+				mi.set_surface_override_material(s, hooked[src])
+			else:
+				mi.set_surface_override_material(s, src if mode == 1 else overrides[src])
+	return await _pass(views, frames, frame_px)
 
 
 const WIND_GLOBAL := &"wind_strength"

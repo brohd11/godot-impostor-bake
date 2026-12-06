@@ -27,16 +27,23 @@ if r.ok():
     - Each surface collapses in the other kind of pass. The caster is a separate shader because writing `DEPTH` disables early depth rejection: in the main pass that cost 3–4 ms in the 5× forest.
     - The `begin_distance` collapse uses `MAIN_CAM_INV_VIEW_MATRIX`, so impostors closer than the switch cast nothing and there are no double shadows.
   - `begin_distance` gives each instance an exact switch distance inside a MultiMesh.
-  - Lighting stays live (sun, sky, SDFGI, time of day); only lighting-independent terms are baked. Ambient gets `AO = mix(1, occlusion, occlusion_strength)`. A small `light()` applies Lambert × `mix(1, occlusion, occlusion_light_affect)` (the crown shadowing itself) plus `backlight` transmission through the open outer leaves. No specular.
+  - Lighting stays live (sun, sky, SDFGI, time of day); only lighting-independent terms are baked. `light()` reproduces Godot's own per-light terms for the source material, so the impostor answers the sun like the mesh at every angle:
+    - Burley diffuse (`diffuse_burley`)
+    - `BACKLIGHT` the way Godot adds it, `backlight_color × (1/π − diffuse)`, scaled per texel by the baked translucency (leaves 1, bark 0)
+    - GGX sun specular with Godot's F0/f90, widened by `specular_spread` / `specular_gain`, because one smooth texel normal stands in for many noisy card normals
+    - With `match_material` (default), `backlight_color`, `roughness` and `specular` come from the source's foliage material.
+  - **Self-shadow without shadow maps** (`occlusion`): a density + openness volume (RG8 3D, 32³ default) over the bake sphere. `light()` marches it toward each directional light from the texel's 3D point (`self_shadow_steps`, `occlusion_light_affect`). Ambient takes AO from the openness (`occlusion_strength`). It matches the mesh's real shadow-map self-shadowing better than the impostor's own caster does, and costs far less, so `cast_shadows` is optional.
+- **Capture hook** (`capture_hook.gdshaderinc`, optional): a source shader that includes it and ends `fragment()` with `IMPOSTOR_CAPTURE(backlight_rgb)` is captured through its own code: exact cutout, bent normals, back-face handling, per-texel translucency. Other materials fall back to an override shader that mirrors their cutout.
+- Normals are stored octahedral (full sphere): card foliage that keeps the crown normal on both faces has visible normals pointing away from the camera, and rebuilding z as positive biased every impostor toward front light.
   - Runs in Forward+, Mobile and Compatibility (web).
 - **Storage**: Basis Universal `PortableCompressedTexture2D`, transcoded at load, so VRAM stays compressed on every platform.
 
 ## Requirements and caveats
 - `Baker.bake` is a coroutine and needs a renderer (editor or windowed run). Bake with Forward+ or Mobile; Compatibility capture colours are off (a warning is added).
 - No depth parallax yet: parts far off the billboard plane shift slightly between blended views at low angles.
-- Real shadows can't resolve needle-scale self-shading at distance, so the baked occlusion stays on with shadows (lowering `occlusion_light_affect` made pines 1.26× too bright). Real shadows mostly fix the back-lit case.
-- In an orthographic editor view the main surface collapses and the unshaded caster surface shows.
-- Self-shadow from occlusion is not directional: sun angle doesn't move shadows inside the crown. Defaults (0.2 / 0.8 / 0.5) were fitted with `test_impostor_lit.gd`: mean brightness within about ±15% of the mesh in high sun, back light and sky-only.
+- With `cast_shadows` on, the impostor also receives its own shadow-map shadow; lower `occlusion_light_affect` (about 0.5) then.
+- Measure with `test_impostor_lit.gd` and `"harness_sweep": true`: a 12-angle sun sweep, measured by compositing over black and white, so anti-aliased edges don't mix in the sky (that bias made earlier impostors look about 25% too dark). On crossed-card oaks at 30 m every angle is within 0.86–1.13 of the mesh, with hue matched. The worst case is high sun (the march through the whole crown is slightly too dark).
+- Alpha-tested source meshes thin out at a distance (far mips average the alpha below the cutout), so at the switch distance the mesh can show far less foliage than its impostor. Fix that on the mesh side (alpha mip scaling / coverage-preserving mips).
 - Bake from the LOD the impostor replaces (ChunkSys `source_lod: "switch"`): reduced LODs are often much sparser than LOD0, and an LOD0 impostor reads denser at the swap.
 
 ## Test

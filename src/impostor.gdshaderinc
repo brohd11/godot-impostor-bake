@@ -2,18 +2,13 @@
 // works on MeshInstance3D and MultiMeshInstance3D alike (MODEL_MATRIX carries the instance).
 // The three captured views nearest the view direction are blended (barycentric in the grid
 // cell). Each frame is sampled by projecting the quad point onto that frame's capture plane.
-// Normal atlas per frame: RG = normal in that frame's view space (z rebuilt, positive), B = depth
-// toward the frame camera (pivot-relative, radius units), A = baked self-occlusion (1 = open).
-// Depth gives each texel its real 3D point: the main pass writes it to LIGHT_VERTEX (shadows and
-// lights are evaluated there, so the crown receives self / neighbour / terrain shadows per pixel);
-// the shadow pass writes it to DEPTH (the shadow map holds the crown's volume, not a flat card).
-// Writing DEPTH disables early depth rejection, which costs milliseconds over thousands of
-// impostors, so casting is a separate variant (impostor_shadow.gdshader, SHADOW_CASTER) on a
-// second surface: each variant collapses its quad in the other kind of pass.
-// The begin_distance collapse uses the main camera in every pass, so impostors closer than the
-// switch neither draw nor cast. Ambient / SDFGI get it through AO (occlusion_strength); direct light goes through a
-// small light(): Lambert scaled by mix(1, open, occlusion_light_affect) plus back-light
-// transmission through the open (outer) part of the crown. No specular: distant foliage.
+// Normal atlas per frame: RG = normal in that frame's view space (octahedral, full sphere), B = depth
+// toward the frame camera (pivot-relative, radius units), A = translucency (share of backlight_color:
+// leaves 1, bark 0).
+// Self-shadowing without shadow maps: `volume` (RG) holds leaf / bark density (R) and sky openness (G)
+// over the bake sphere (occlusion.gd density_volume). Each texel's depth gives its 3D point; light()
+// marches the density from there toward each directional light (self_shadow_steps taps), and ambient AO
+// is the openness there.
 // Octahedral mapping and 3-frame blending adapted from godot-imposter (MIT, Zhang Juntao),
 // itself based on Godot-Octahedral-Impostors (wojtekpil).
 // Shared body: included by impostor.gdshader (main) and impostor_shadow.gdshader (shadow caster).
@@ -36,11 +31,18 @@ uniform float begin_distance = 0.0;
 // node visibility ranges no longer apply. end <= 0 = no end. Per node (instance uniform), so pooled
 // MultiMeshes share the species material: set_instance_shader_parameter("instance_range", 1.0).
 instance uniform float instance_range = 0.0;
+uniform sampler3D volume : filter_linear, repeat_disable;
+uniform bool use_volume = false;
+uniform float density_max = 1.0;      // R * density_max = extinction per bake radius
+uniform int self_shadow_steps = 6;
 uniform float occlusion_strength : hint_range(0.0, 1.0) = 0.2;
 uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 0.8;
-uniform float backlight : hint_range(0.0, 1.0) = 0.5;
-// Multiplies the atlas colour (Options.albedo_tint): brightness / hue correction without a recapture.
-uniform vec4 albedo_tint : source_color = vec4(1.0);
+// BACKLIGHT of the source material (Options.backlight_color * backlight): light let through from behind.
+uniform vec3 backlight_color = vec3(0.5);
+uniform bool diffuse_burley = true;
+uniform bool direct_specular = true;
+// Multiplies the atlas colour, linear (Options.albedo_tint): brightness / hue correction without a recapture.
+uniform vec4 albedo_tint = vec4(1.0);
 // TEMP diagnostics: 1 receiver without LIGHT_VERTEX, 2 caster flat depth, 3 caster ignores the
 // collapse, 4 caster off.
 uniform int debug_mode = 0;
@@ -52,7 +54,8 @@ varying flat vec3 v_w;
 varying vec2 v_uv1;
 varying vec2 v_uv2;
 varying vec2 v_uv3;
-varying float v_open;
+varying float v_trans;   // translucency of the texel
+varying vec3 v_pos_obj;  // the texel's point, object space
 // Optional far lighting: a shader that defines FAR_SUN(world_pos, view_dist) and FAR_AO(world_pos,
 // view_dist) before including this file gets its direct sunlight and AO scaled by them (e.g. a baked
 // sun-visibility mask past the real shadow distance, cloud shadows).
@@ -66,6 +69,8 @@ varying flat vec3 v_dir_view;  // view direction * radius, view space (depth axi
 varying flat vec3 v_mv0;       // object -> view basis (instance rotation / scale) for normals
 varying flat vec3 v_mv1;
 varying flat vec3 v_mv2;
+varying vec3 v_plane_obj;      // the quad point on the plane through the pivot, object space
+varying flat vec3 v_dir_obj;   // view direction * radius, object space
 
 vec3 octa_decode(vec2 c) {
 	vec3 p;
@@ -181,6 +186,8 @@ void vertex() {
 	mat4 mv = VIEW_MATRIX * model;  // MODEL_MATRIX includes the instance here
 	v_plane_view = (mv * vec4(pivot + p, 1.0)).xyz;
 	v_dir_view = (mv * vec4(dir * radius, 0.0)).xyz;
+	v_plane_obj = pivot + p;
+	v_dir_obj = dir * radius;
 	v_mv0 = mv[0].xyz;
 	v_mv1 = mv[1].xyz;
 	v_mv2 = mv[2].xyz;
@@ -222,11 +229,14 @@ vec2 tile_uv(vec2 frame, vec2 uv) {
 	return (frame + clamp(uv, inset, 1.0 - inset)) / frames;
 }
 
-// Frame-space normal (RG) to object space through that frame's capture basis.
+// Frame-space normal (RG, octahedral) to object space through that frame's capture basis.
 vec3 frame_normal(vec2 frame, vec4 t) {
 	mat3 b = view_basis(octa_decode(frame / max(frames - 1.0, 1.0)));
-	vec2 xy = t.rg * 2.0 - 1.0;
-	return b * vec3(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
+	vec2 f = t.rg * 2.0 - 1.0;
+	vec3 n = vec3(f, 1.0 - abs(f.x) - abs(f.y));
+	float k = clamp(-n.z, 0.0, 1.0);
+	n.xy += vec2(n.x >= 0.0 ? -k : k, n.y >= 0.0 ? -k : k);
+	return b * normalize(n);
 }
 
 void fragment() {
@@ -249,14 +259,16 @@ void fragment() {
 #else
 	LIGHT_VERTEX = debug_mode == 1 ? VERTEX : pos_view;
 	vec3 n = frame_normal(v_f1, n1) * v_w.x + frame_normal(v_f2, n2) * v_w.y + frame_normal(v_f3, n3) * v_w.z;
-	AO = mix(1.0, da.y, occlusion_strength);
+	v_pos_obj = v_plane_obj + v_dir_obj * (da.x * 2.0 - 1.0);
+	float open = use_volume ? texture(volume, (v_pos_obj - pivot) / (2.0 * radius) + 0.5).g : 1.0;
+	AO = mix(1.0, open, occlusion_strength);
 #ifdef FAR_SUN
 	vec3 far_world = (INV_VIEW_MATRIX * vec4(pos_view, 1.0)).xyz;
 	float far_dist = length(pos_view);
 	v_far_sun = FAR_SUN(far_world, far_dist);
 	AO *= FAR_AO(far_world, far_dist);
 #endif
-	v_open = da.y;
+	v_trans = da.y;
 	NORMAL = normalize(mat3(v_mv0, v_mv1, v_mv2) * n);
 	ROUGHNESS = roughness_value;
 	SPECULAR = specular_value;
@@ -264,14 +276,57 @@ void fragment() {
 }
 
 #ifndef SHADOW_CASTER
+float imp_schlick(float u) {
+	float m = clamp(1.0 - u, 0.0, 1.0);
+	float m2 = m * m;
+	return m2 * m2 * m;
+}
+
+// Godot's scene_forward_lights light_compute(), diffuse + backlight + GGX specular, for one light.
 void light() {
 	float ndl = dot(NORMAL, LIGHT);
-	float direct = max(ndl, 0.0) * mix(1.0, v_open, occlusion_light_affect);
-	float through = max(-ndl, 0.0) * backlight * v_open;
+	float cndl = clamp(ndl, 0.0, 1.0);
+	float cndv = clamp(dot(NORMAL, VIEW), 1e-4, 1.0);
+	vec3 h = normalize(VIEW + LIGHT);
+	float cldh = clamp(dot(LIGHT, h), 0.0, 1.0);
+	float diffuse_nl = cndl / PI;
+	if (diffuse_burley) {
+		float fd90_m1 = 2.0 * cldh * cldh * ROUGHNESS - 0.5;
+		diffuse_nl *= (1.0 + fd90_m1 * imp_schlick(cndv)) * (1.0 + fd90_m1 * imp_schlick(cndl));
+	}
+	float self_k = 1.0;
+	if (use_volume && self_shadow_steps > 0 && LIGHT_IS_DIRECTIONAL) {
+		// march the density from the texel toward the light to where the ray leaves the bake sphere
+		vec3 l_obj = normalize(transpose(mat3(v_mv0, v_mv1, v_mv2)) * LIGHT);
+		vec3 q = v_pos_obj - pivot;
+		float b = dot(q, l_obj);
+		float t_exit = -b + sqrt(max(b * b - dot(q, q) + radius * radius, 0.0));
+		float ds = t_exit / float(self_shadow_steps);
+		float tau = 0.0;
+		for (int i = 0; i < self_shadow_steps; i++) {
+			vec3 s = q + l_obj * (ds * (float(i) + 0.5));
+			tau += texture(volume, s / (2.0 * radius) + 0.5).r;
+		}
+		tau *= density_max * ds / radius;
+		self_k = mix(1.0, exp(-tau), occlusion_light_affect);
+	}
 	float far_k = 1.0;
 #ifdef FAR_SUN
 	far_k = LIGHT_IS_DIRECTIONAL ? v_far_sun : 1.0;
 #endif
-	DIFFUSE_LIGHT += (direct + through) * ATTENUATION * far_k * LIGHT_COLOR / PI;
+	vec3 k = ATTENUATION * far_k * self_k * LIGHT_COLOR;
+	DIFFUSE_LIGHT += (diffuse_nl + backlight_color * v_trans * max(1.0 / PI - diffuse_nl, 0.0)) * k;
+	if (direct_specular && cndl > 0.0) {
+		float cndh = clamp(dot(NORMAL, h), 0.0, 1.0);
+		float a = ROUGHNESS * ROUGHNESS;
+		float a2 = a * a;
+		float d = cndh * cndh * (a2 - 1.0) + 1.0;
+		float D = a2 / (PI * d * d);
+		float V = 0.5 / (cndl * sqrt(cndv * cndv * (1.0 - a2) + a2) + cndv * sqrt(cndl * cndl * (1.0 - a2) + a2));
+		float f0 = 0.16 * specular_value * specular_value;  // material specular (Godot's dielectric F0)
+		float f90 = clamp(f0 * 16.5, 0.0, 1.0);  // Godot's: dielectric foliage tops out near 0.24 at grazing
+		float F = f0 + (f90 - f0) * imp_schlick(cldh);
+		SPECULAR_LIGHT += cndl * D * V * F * SPECULAR_AMOUNT * k;  // SPECULAR_AMOUNT: the light's
+	}
 }
 #endif

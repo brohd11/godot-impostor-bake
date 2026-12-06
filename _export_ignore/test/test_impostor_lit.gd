@@ -6,6 +6,20 @@ extends SceneTree
 ##   "harness_multimesh": true  draw the impostors through one MultiMeshInstance3D (random yaw per tree)
 ##   "harness_ground": true     add a ground plane (see cast shadows; luminance stats then include it)
 ##   "harness_distance": 40     camera distance instead of 90 m; "harness_crop": 160 crop half size
+##   "harness_sweep": true      sun sweep: elevation 15/35/60/85 x azimuth front/side/back (+ amb) instead
+##                              of SUNS; ends with a ratio table (lum and r/g/b, impostor / mesh)
+##   "harness_suns": ["amb", "e35_side"]  only these sun cases
+##   "harness_mesh_params": {"specular": 0.0}  set on every ShaderMaterial of the mesh side after the bake
+##   "harness_flat_ambient": true  constant white ambient, no reflections, no sun (pure albedo A/B)
+##   "harness_composite": true  (default with harness_sweep) measure by compositing: each side is shot over
+##                              black and over white (linear tonemap, sky still lights it, no FXAA), so
+##                              per pixel alpha = 1 - (white - black) and premultiplied colour = black shot.
+##                              lum / rgb = un-premultiplied mean colour (sum colour / sum alpha), cov = sum alpha
+##                              ratio, look = summed luminance ratio (what the tree adds to the frame).
+##                              Unbiased by anti-aliased edges mixing in the sky.
+##   "harness_no_shadows": true  sun shadows off (lighting-model A/B without self-shadowing)
+##   "harness_no_autolod": true  mesh_lod_threshold 0 (the mesh draws full detail, like the capture)
+##   "harness_force_lod0": true the mesh side always draws LOD0 (no auto-LOD); default: its own switching
 ## godot --path . --resolution 1280x720 --script res://addons/_lib/impostor_bake/_export_ignore/test/test_impostor_lit.gd -- [out_dir] [options json] [prefab.tscn ...]
 ## Lit A/B: the prefab (its own LOD switching) vs its impostor, same camera, sun and sky as
 ## test_world/stream_test.tscn (procedural sky, sky ambient, filmic). The mesh gets sun shadows
@@ -27,12 +41,17 @@ const SUNS := {  # name -> sun rotation (deg)
 	"back": Vector3(-20, 180, 0),    # low, behind the tree (camera looks -Z)
 	"amb": Vector3(-90, 0, 0),       # sun off: sky ambient only (separates albedo from lighting)
 }
+## Sweep: camera on +Z looking -Z; sun yaw 0 = light from behind the camera (front lit), 90 = side,
+## 180 = behind the tree.
+const SWEEP_ELEV := [15, 35, 60, 85]
+const SWEEP_AZ := {"front": 0, "side": 90, "back": 180}
 const CROP := 48  # half size of the square crop around the tree
 
 var _started := false
 var _crop_half := CROP
 var _cam: Camera3D
 var _sun: DirectionalLight3D
+var _suns := SUNS
 
 
 func _process(_d: float) -> bool:
@@ -49,8 +68,37 @@ func _run() -> void:
 	var prefabs: Array = a.slice(2) if a.size() > 2 else PREFABS
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	_setup()
+	if extra.get("harness_no_autolod", false):
+		root.mesh_lod_threshold = 0.0
+	_sun.shadow_enabled = not extra.get("harness_no_shadows", false)
+	var composite: bool = extra.get("harness_composite", extra.get("harness_sweep", false))
+	if composite:
+		var cenv: Environment = (root.get_node("WorldEnvironment") as WorldEnvironment).environment
+		cenv.background_mode = Environment.BG_COLOR
+		cenv.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+		root.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+		root.use_debanding = false
+	if extra.get("harness_flat_ambient", false):
+		var env: Environment = (root.get_node("WorldEnvironment") as WorldEnvironment).environment
+		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+		env.ambient_light_color = Color.WHITE
+		env.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED
+		env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
 	var rows := []
 	var sheet_rows := []
+	var table := {}  # sun name -> [lum ratio, r, g, b ratios]
+	if extra.get("harness_sweep", false):
+		_suns = {}
+		for e in SWEEP_ELEV:
+			for az in SWEEP_AZ:
+				_suns["e%d_%s" % [e, az]] = Vector3(-e, SWEEP_AZ[az], 0)
+		_suns["amb"] = SUNS["amb"]
+	if extra.has("harness_suns"):
+		var keep := {}
+		for k in extra.harness_suns:
+			if _suns.has(k):
+				keep[k] = _suns[k]
+		_suns = keep
 	for path in prefabs:
 		var proto: Node3D = load(path).instantiate()
 		var parts := []
@@ -63,6 +111,12 @@ func _run() -> void:
 		if not r.ok():
 			push_error("bake failed: %s" % path)
 			continue
+		for part in parts:
+			for mat in part.get("surface_materials", []) + [part.get("material_override")] + _mesh_materials(part.mesh):
+				if mat is ShaderMaterial:
+					for k in extra.get("harness_mesh_params", {}):
+						var v = extra.harness_mesh_params[k]
+						mat.set_shader_parameter(k, Color(v[0], v[1], v[2], 1.0) if v is Array else v)
 		var grove := int(extra.get("harness_grove", 1))
 		var spacing := float(extra.get("harness_spacing", 7.0))
 		var src := Node3D.new()  # mesh trees
@@ -121,14 +175,18 @@ func _run() -> void:
 			root.add_child(ground)
 		if extra.has("harness_crop"):
 			_crop_half = int(extra.harness_crop)
-		for sun_name in SUNS:
-			_sun.rotation_degrees = SUNS[sun_name]
+		for sun_name in _suns:
+			_sun.rotation_degrees = _suns[sun_name]
 			_sun.visible = sun_name != "amb"
 			for d: float in ([float(extra.harness_distance)] if extra.has("harness_distance") else DISTANCES):
 				var center: Vector3 = r.pivot
 				_cam.look_at_from_position(Vector3(center.x, 2.0, center.z + d), center, Vector3.UP)
 				var bg := await _shot(src, imp, -1)
+				if extra.get("harness_force_lod0", false):
+					_force_lod0(src, true)
 				var m := await _shot(src, imp, 0)
+				if extra.get("harness_force_lod0", false):
+					_force_lod0(src, false)
 				var i := await _shot(src, imp, 1)
 				_force_lod0(src, true)
 				var m0 := await _shot(src, imp, 0)
@@ -136,9 +194,20 @@ func _run() -> void:
 				var sm := _stats(m, bg)
 				var si := _stats(i, bg)
 				var s0 := _stats(m0, bg)
+				if composite:
+					if extra.get("harness_force_lod0", false):
+						_force_lod0(src, true)
+					sm = await _composite(src, imp, 0)
+					if extra.get("harness_force_lod0", false):
+						_force_lod0(src, false)
+					si = await _composite(src, imp, 1)
+					s0 = sm
 				var lum: float = si.lum / maxf(sm.lum, 1e-6)
 				var cov: float = float(si.n) / maxf(sm.n, 1.0)
-				rows.append("%-28s %-5s %4dm  lum mesh %.4f imp %.4f  ratio %.2f  coverage %.2f | vs LOD0: lum %.2f cov %.2f" % [stem, sun_name, d, sm.lum, si.lum, lum, cov, si.lum / maxf(s0.lum, 1e-6), float(si.n) / maxf(s0.n, 1.0)])
+				var rgb: Vector3 = si.rgb / sm.rgb.max(Vector3.ONE * 1e-6)
+				var look: float = si.get("look", 0.0) / maxf(sm.get("look", 0.0), 1e-6)
+				table["%s|%s" % [stem, sun_name]] = [lum, rgb.x, rgb.y, rgb.z, cov, look]
+				rows.append("%-28s %-9s %4dm  lum mesh %.4f imp %.4f  ratio %.2f  coverage %.2f | vs LOD0: lum %.2f cov %.2f" % [stem, sun_name, d, sm.lum, si.lum, lum, cov, si.lum / maxf(s0.lum, 1e-6), float(si.n) / maxf(s0.n, 1.0)])
 				var cpx := _cam.unproject_position(center) * (Vector2(m.get_size()) / root.get_viewport().get_visible_rect().size)
 				if rows.size() == 1: m.save_png(out_dir.path_join("full_mesh.png")); _crop(m, cpx).save_png(out_dir.path_join("crop0.png"))
 				sheet_rows.append([_crop(m, cpx), _crop(i, cpx)])
@@ -148,9 +217,19 @@ func _run() -> void:
 			ground.queue_free()
 		await RenderingServer.frame_post_draw
 	print("\n".join(rows))
+	if not table.is_empty():
+		print("\n%-44s %6s %6s %6s %6s %6s %6s" % ["case (impostor / mesh)", "lum", "r", "g", "b", "cov", "look"])
+		var worst := 0.0
+		for k in table:
+			var v: Array = table[k]
+			worst = maxf(worst, absf(v[0] - 1.0))
+			print("%-44s %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f" % [k, v[0], v[1], v[2], v[3], v[4], v[5]])
+		print("worst |lum ratio - 1|: %.3f" % worst)
+		var f := FileAccess.open(out_dir.path_join("sweep.json"), FileAccess.WRITE)
+		f.store_string(JSON.stringify(table, "\t"))
 	# 4 cases per row (sun x distance), each mesh | impostor, crops scaled 3x
 	var s := _crop_half * 2 * (3 if _crop_half <= 64 else 1)
-	var per := SUNS.size() * DISTANCES.size()
+	var per := _suns.size() * DISTANCES.size()
 	var nrows := ceili(sheet_rows.size() / float(per))
 	var sheet := Image.create_empty(s * 2 * per, s * nrows, false, Image.FORMAT_RGBA8)
 	for k in sheet_rows.size():
@@ -171,6 +250,7 @@ func _setup() -> void:
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	var we := WorldEnvironment.new()
+	we.name = "WorldEnvironment"
 	we.environment = env
 	root.add_child(we)
 	_sun = DirectionalLight3D.new()
@@ -192,6 +272,36 @@ func _shot(src: Node3D, imp: Node3D, which: int) -> Image:
 	var img := root.get_viewport().get_texture().get_image()
 	img.convert(Image.FORMAT_RGBA8)
 	return img
+
+
+## Shot over black and over white: {n: summed alpha, lum: un-premultiplied mean luminance, rgb, look:
+## summed premultiplied luminance}.
+func _composite(src: Node3D, imp: Node3D, which: int) -> Dictionary:
+	var env: Environment = (root.get_node("WorldEnvironment") as WorldEnvironment).environment
+	env.background_color = Color.BLACK
+	var b := await _shot(src, imp, which)
+	env.background_color = Color.WHITE
+	var w := await _shot(src, imp, which)
+	var asum := 0.0
+	var rgb := Vector3.ZERO
+	var bd := b.get_data()
+	var wd := w.get_data()
+	var lut := PackedFloat32Array()
+	lut.resize(256)
+	for k in 256:
+		lut[k] = Color(k / 255.0, 0, 0).srgb_to_linear().r
+	for i in range(0, bd.size(), 4):
+		var br := lut[bd[i]]
+		var bg := lut[bd[i + 1]]
+		var bb := lut[bd[i + 2]]
+		var a := 1.0 - ((lut[wd[i]] - br) + (lut[wd[i + 1]] - bg) + (lut[wd[i + 2]] - bb)) / 3.0
+		if a < 0.004:
+			continue
+		asum += a
+		rgb += Vector3(br, bg, bb)
+	var look := 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+	var col := rgb / maxf(asum, 1e-6)
+	return {"n": asum, "lum": look / maxf(asum, 1e-6), "rgb": col, "look": look}
 
 
 func _switch_lod(src: Node3D, from: float) -> String:
@@ -226,6 +336,7 @@ func _force_lod0_one(src: Node, on: bool) -> void:
 func _stats(img: Image, bg: Image) -> Dictionary:
 	var n := 0
 	var sum := 0.0
+	var rgb := Vector3.ZERO
 	var w := img.get_width()
 	var h := img.get_height()
 	for y in h:
@@ -236,8 +347,9 @@ func _stats(img: Image, bg: Image) -> Dictionary:
 				continue
 			var l := c.srgb_to_linear()
 			sum += 0.2126 * l.r + 0.7152 * l.g + 0.0722 * l.b
+			rgb += Vector3(l.r, l.g, l.b)
 			n += 1
-	return {"n": n, "lum": sum / maxf(n, 1.0)}
+	return {"n": n, "lum": sum / maxf(n, 1.0), "rgb": rgb / maxf(n, 1.0)}
 
 
 func _crop(img: Image, c: Vector2) -> Image:
@@ -257,3 +369,10 @@ func _collect(n: Node, xf: Transform3D, out: Array, is_root := false, lod_name :
 		out.append({"mesh": n.mesh, "xform": xf, "material_override": n.material_override, "surface_materials": mats})
 	for c in n.get_children():
 		_collect(c, xf, out, false, lod_name)
+
+
+func _mesh_materials(mesh: Mesh) -> Array:
+	var out := []
+	for i in mesh.get_surface_count():
+		out.append(mesh.surface_get_material(i))
+	return out

@@ -8,6 +8,8 @@ var mesh: Mesh
 var material: ShaderMaterial
 var albedo: Image
 var normal: Image
+## Directional transmittance volume (occlusion option), also bound to the material as `volume`.
+var volume: Texture3D
 ## Bounding sphere of the source in object space.
 var pivot := Vector3.ZERO
 var radius := 0.0
