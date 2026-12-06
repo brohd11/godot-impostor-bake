@@ -44,6 +44,10 @@ if r.ok():
 - With `cast_shadows` on, the impostor also receives its own shadow-map shadow; lower `occlusion_light_affect` (about 0.5) then.
 - Measure with `test_impostor_lit.gd` and `"harness_sweep": true`: a 12-angle sun sweep, measured by compositing over black and white, so anti-aliased edges don't mix in the sky (that bias made earlier impostors look about 25% too dark). On crossed-card oaks at 30 m every angle is within 0.86–1.13 of the mesh, with hue matched. The worst case is high sun (the march through the whole crown is slightly too dark).
 - Alpha-tested source meshes thin out at a distance (far mips average the alpha below the cutout), so at the switch distance the mesh can show far less foliage than its impostor. Fix that on the mesh side (alpha mip scaling / coverage-preserving mips).
+- Use an odd `frames` (default 13): only then is a view captured straight down. With 12, top views blend three views 6° off
+  vertical, which smears trunk and branches into a bright streak (crowns read as donuts from above).
+- Top views are low resolution: every frame fits the whole object, so a tall tree's crown seen from above fills only a fraction of
+  the frame (about 25 of 128 px for the oaks).
 - Bake from the LOD the impostor replaces (ChunkSys `source_lod: "switch"`): reduced LODs are often much sparser than LOD0, and an LOD0 impostor reads denser at the swap.
 
 ## Test

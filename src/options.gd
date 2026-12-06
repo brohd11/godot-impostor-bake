@@ -2,8 +2,10 @@ extends RefCounted
 #! namespace ImpostorBake class Options
 ## Settings for [code]Baker.bake[/code].
 
-## Views per axis (frames x frames tiles in the atlas).
-var frames := 12
+## Views per axis (frames x frames tiles in the atlas). Odd counts put a captured view exactly at the zenith
+## (hemi) / poles; with an even count, looking straight down blends three views about 6 degrees off vertical, which
+## smears the trunk and branches into a bright streak across the crown.
+var frames := 13
 ## Pixels per tile; the atlas is frames * frame_px square.
 var frame_px := 128
 ## Hemi-octahedral (upper half only: trees, props on the ground) or full sphere.

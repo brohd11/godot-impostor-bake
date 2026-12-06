@@ -13,6 +13,8 @@
 // itself based on Godot-Octahedral-Impostors (wojtekpil).
 // Shared body: included by impostor.gdshader (main) and impostor_shadow.gdshader (shadow caster).
 
+#include "res://addons/_lib/impostor_bake/src/impostor_octa.gdshaderinc"
+
 uniform sampler2D albedo_atlas : source_color, filter_linear_mipmap, repeat_disable;
 uniform sampler2D normal_atlas : filter_linear_mipmap, repeat_disable;
 uniform float frames = 12.0;
@@ -73,45 +75,15 @@ varying vec3 v_plane_obj;      // the quad point on the plane through the pivot,
 varying flat vec3 v_dir_obj;   // view direction * radius, object space
 
 vec3 octa_decode(vec2 c) {
-	vec3 p;
-	if (hemi) {
-		p = vec3(c.x - c.y, 0.0, -1.0 + c.x + c.y);
-		p.y = 1.0 - abs(p.x) - abs(p.z);
-	} else {
-		vec2 q = (c - 0.5) * 2.0;
-		p = vec3(q.x, 0.0, q.y);
-		float ax = abs(p.x);
-		float az = abs(p.z);
-		p.y = 1.0 - ax - az;
-		if (p.y < 0.0) {
-			p.x = sign(p.x) * (1.0 - az);
-			p.z = sign(p.z) * (1.0 - ax);
-		}
-	}
-	return normalize(p);
+	return imp_octa_decode(c, hemi);
 }
 
 vec2 octa_encode(vec3 d) {
-	if (hemi) {
-		d.y = max(d.y, 0.0);
-		vec3 o = d / max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6);
-		return (vec2(o.x + o.z, o.z - o.x) + 1.0) * 0.5;
-	}
-	vec3 octant = sign(d);
-	vec3 o = d / max(dot(d, octant), 1e-6);
-	if (o.y < 0.0) {
-		vec3 a = abs(o);
-		o.x = octant.x * (1.0 - a.z);
-		o.z = octant.z * (1.0 - a.x);
-	}
-	return (o.xz + 1.0) * 0.5;
+	return imp_octa_encode(d, hemi);
 }
 
 mat3 view_basis(vec3 d) {
-	vec3 up = abs(d.y) > 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-	vec3 x = normalize(cross(up, d));
-	vec3 y = cross(d, x);
-	return mat3(x, y, d);
+	return imp_view_basis(d);
 }
 
 vec2 frame_uv(vec2 frame, vec3 p) {

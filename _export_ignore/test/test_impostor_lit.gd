@@ -19,6 +19,9 @@ extends SceneTree
 ##                              Unbiased by anti-aliased edges mixing in the sky.
 ##   "harness_no_shadows": true  sun shadows off (lighting-model A/B without self-shadowing)
 ##   "harness_no_autolod": true  mesh_lod_threshold 0 (the mesh draws full detail, like the capture)
+##   "harness_pitch": -90       camera straight above the pivot (harness_distance up), looking down (top view)
+##   "harness_profile": true    with compositing: un-premultiplied luminance in 8 rings from the crown centre (out
+##                              to the bake radius on screen), impostor / mesh per ring
 ##   "harness_force_lod0": true the mesh side always draws LOD0 (no auto-LOD); default: its own switching
 ## godot --path . --resolution 1280x720 --script res://addons/_lib/impostor_bake/_export_ignore/test/test_impostor_lit.gd -- [out_dir] [options json] [prefab.tscn ...]
 ## Lit A/B: the prefab (its own LOD switching) vs its impostor, same camera, sun and sky as
@@ -52,6 +55,10 @@ var _crop_half := CROP
 var _cam: Camera3D
 var _sun: DirectionalLight3D
 var _suns := SUNS
+var _prof_c := Vector2(-1, -1)  # radial profile centre (px) and radius (px); x < 0 = off
+var _prof_r := 1.0
+var extra_dbg_path := ""
+var _prof_rr := 1.0  # ring radius (shot px), from the mesh shot
 
 
 func _process(_d: float) -> bool:
@@ -71,6 +78,7 @@ func _run() -> void:
 	if extra.get("harness_no_autolod", false):
 		root.mesh_lod_threshold = 0.0
 	_sun.shadow_enabled = not extra.get("harness_no_shadows", false)
+	extra_dbg_path = out_dir.path_join("composite_black.png") if extra.get("harness_profile", false) else ""
 	var composite: bool = extra.get("harness_composite", extra.get("harness_sweep", false))
 	if composite:
 		var cenv: Environment = (root.get_node("WorldEnvironment") as WorldEnvironment).environment
@@ -180,7 +188,15 @@ func _run() -> void:
 			_sun.visible = sun_name != "amb"
 			for d: float in ([float(extra.harness_distance)] if extra.has("harness_distance") else DISTANCES):
 				var center: Vector3 = r.pivot
-				_cam.look_at_from_position(Vector3(center.x, 2.0, center.z + d), center, Vector3.UP)
+				if float(extra.get("harness_pitch", 0.0)) <= -89.0:
+					_cam.look_at_from_position(center + Vector3(0, d, 0), center, Vector3(0, 0, -1))
+				else:
+					_cam.look_at_from_position(Vector3(center.x, 2.0, center.z + d), center, Vector3.UP)
+				if extra.get("harness_profile", false):
+					await RenderingServer.frame_post_draw
+					# viewport coordinates; _composite scales them to the shot's size
+					_prof_c = _cam.unproject_position(center)
+					_prof_r = _cam.unproject_position(center + _cam.global_basis.x * r.radius).distance_to(_prof_c)
 				var bg := await _shot(src, imp, -1)
 				if extra.get("harness_force_lod0", false):
 					_force_lod0(src, true)
@@ -207,6 +223,19 @@ func _run() -> void:
 				var rgb: Vector3 = si.rgb / sm.rgb.max(Vector3.ONE * 1e-6)
 				var look: float = si.get("look", 0.0) / maxf(sm.get("look", 0.0), 1e-6)
 				table["%s|%s" % [stem, sun_name]] = [lum, rgb.x, rgb.y, rgb.z, cov, look]
+				if sm.has("rings"):
+					var line := "rings %-9s imp/mesh:" % sun_name
+					var ml := "  mesh lum:"
+					var il := "  imp lum:"
+					for k in 8:
+						var mr: Vector2 = sm.rings[k]
+						var ir: Vector2 = si.rings[k]
+						var m_l := mr.x / maxf(mr.y, 1e-6)
+						var i_l := ir.x / maxf(ir.y, 1e-6)
+						line += " %5.2f" % (i_l / maxf(m_l, 1e-6) if mr.y > 1.0 and ir.y > 1.0 else 0.0)
+						ml += " %6.4f" % m_l
+						il += " %6.4f" % i_l
+					rows.append(line + ml + il)
 				rows.append("%-28s %-9s %4dm  lum mesh %.4f imp %.4f  ratio %.2f  coverage %.2f | vs LOD0: lum %.2f cov %.2f" % [stem, sun_name, d, sm.lum, si.lum, lum, cov, si.lum / maxf(s0.lum, 1e-6), float(si.n) / maxf(s0.n, 1.0)])
 				var cpx := _cam.unproject_position(center) * (Vector2(m.get_size()) / root.get_viewport().get_visible_rect().size)
 				if rows.size() == 1: m.save_png(out_dir.path_join("full_mesh.png")); _crop(m, cpx).save_png(out_dir.path_join("crop0.png"))
@@ -284,6 +313,26 @@ func _composite(src: Node3D, imp: Node3D, which: int) -> Dictionary:
 	var w := await _shot(src, imp, which)
 	var asum := 0.0
 	var rgb := Vector3.ZERO
+	var ring_l := PackedFloat32Array()  # per ring: summed premultiplied lum, summed alpha
+	ring_l.resize(8)
+	var ring_a := PackedFloat32Array()
+	ring_a.resize(8)
+	var wpx := b.get_width()
+	var k_px := float(wpx) / root.get_viewport().get_visible_rect().size.x
+	var pc := _prof_c * k_px
+	if which == 0 and _prof_c.x >= 0.0:
+		# ring radius from the mesh's covered extent (98th percentile distance), shared with the impostor shot
+		var ds := PackedFloat32Array()
+		var bdat := b.get_data()
+		var wdat := w.get_data()
+		for j in range(0, bdat.size(), 16):  # every 4th pixel is enough
+			if wdat[j] - bdat[j] < 230:  # covered: differs between the black and white shots
+				ds.append(Vector2((j / 4) % wpx, (j / 4) / wpx).distance_to(pc))
+		ds.sort()
+		_prof_rr = ds[int(ds.size() * 0.98)] if ds.size() > 10 else _prof_r * k_px
+	var pr := maxf(_prof_rr, 1.0)
+	if extra_dbg_path != "":
+		b.save_png(extra_dbg_path)
 	var bd := b.get_data()
 	var wd := w.get_data()
 	var lut := PackedFloat32Array()
@@ -299,9 +348,21 @@ func _composite(src: Node3D, imp: Node3D, which: int) -> Dictionary:
 			continue
 		asum += a
 		rgb += Vector3(br, bg, bb)
+		if _prof_c.x >= 0.0:
+			var px := Vector2((i / 4) % wpx, (i / 4) / wpx)
+			var ring := int(px.distance_to(pc) / pr * 8.0)
+			if ring < 8:
+				ring_l[ring] += 0.2126 * br + 0.7152 * bg + 0.0722 * bb
+				ring_a[ring] += a
 	var look := 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
 	var col := rgb / maxf(asum, 1e-6)
-	return {"n": asum, "lum": look / maxf(asum, 1e-6), "rgb": col, "look": look}
+	var out := {"n": asum, "lum": look / maxf(asum, 1e-6), "rgb": col, "look": look}
+	if _prof_c.x >= 0.0:
+		var rings := []
+		for k in 8:
+			rings.append(Vector2(ring_l[k], ring_a[k]))
+		out["rings"] = rings
+	return out
 
 
 func _switch_lod(src: Node3D, from: float) -> String:
