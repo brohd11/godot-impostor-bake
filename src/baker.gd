@@ -31,7 +31,9 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	var occ := {}
 	if opts.occlusion:
 		occ = {"res": opts.occlusion_res, "dirs": opts.occlusion_dirs, "extinction": opts.occlusion_extinction}
-	var cap: Dictionary = await Capture.capture(parts, opts.frames, opts.frame_px, opts.hemi, occ)
+	var cap_opts := {"supersample": clampi(opts.capture_supersample, 1, 2), "mip_bias": opts.capture_mip_bias,
+		"materials": opts.capture_materials, "normal_spherify": opts.normal_spherify}
+	var cap: Dictionary = await Capture.capture(parts, opts.frames, opts.frame_px, opts.hemi, occ, cap_opts)
 	t["capture"] = Time.get_ticks_msec() - t0
 	r.stats["time_ms"] = t
 	if cap.has("error"):
@@ -57,6 +59,7 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	if opts.preserve_coverage:
 		preserve_coverage(r.albedo, opts.alpha_scissor)
 	var mat := ShaderMaterial.new()
+	# The shader goes on first: params set without one don't survive duplicate() (caster surface).
 	mat.shader = SHADER
 	mat.set_shader_parameter("albedo_atlas", _texture(r.albedo, opts, r.stats))
 	mat.set_shader_parameter("normal_atlas", _texture(r.normal, opts, r.stats))
@@ -65,13 +68,6 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	mat.set_shader_parameter("hemi", opts.hemi)
 	mat.set_shader_parameter("pivot", r.pivot)
 	mat.set_shader_parameter("radius", r.radius)
-	mat.set_shader_parameter("alpha_scissor", opts.alpha_scissor)
-	mat.set_shader_parameter("roughness_value", opts.roughness)
-	mat.set_shader_parameter("specular_value", opts.specular)
-	mat.set_shader_parameter("begin_distance", opts.begin_distance)
-	mat.set_shader_parameter("occlusion_strength", opts.occlusion_strength if opts.occlusion else 0.0)
-	mat.set_shader_parameter("occlusion_light_affect", opts.occlusion_light_affect if opts.occlusion else 0.0)
-	mat.set_shader_parameter("backlight", opts.backlight)
 	t["compress"] = Time.get_ticks_msec() - t0
 	# Surface 0 draws in camera passes; surface 1 (cast_shadows) only in shadow passes, writing the
 	# baked depth. Each shader collapses its quad in the other kind of pass.
@@ -80,15 +76,40 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, quad_arrays)
 	mesh.surface_set_material(0, mat)
 	if opts.cast_shadows:
-		var smat := mat.duplicate() as ShaderMaterial
-		smat.shader = SHADOW_SHADER
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, quad_arrays)
-		mesh.surface_set_material(1, smat)
+		mesh.surface_set_material(1, mat.duplicate())
+	apply_material(mesh, opts)
+	# Lets runtime code recognise impostors whatever shader (override) they use.
+	mesh.set_meta(&"impostor_bake", true)
 	# The shader moves the vertices: culling must use the whole bake sphere.
 	mesh.custom_aabb = AABB(r.pivot - Vector3.ONE * r.radius, Vector3.ONE * r.radius * 2.0)
 	r.material = mat
 	r.mesh = mesh
 	return r
+
+
+## (Re)applies the runtime-only options (Options.MATERIAL_KEYS) to an impostor mesh's materials:
+## shaders, shading uniforms, tint, extra shader_params. No recapture; the atlases are kept.
+static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
+	for s in mesh.get_surface_count():
+		var mat := mesh.surface_get_material(s) as ShaderMaterial
+		if mat == null:
+			continue
+		var caster := s == 1
+		if caster:
+			mat.shader = opts.shadow_shader if opts.shadow_shader != null else SHADOW_SHADER
+		else:
+			mat.shader = opts.shader if opts.shader != null else SHADER
+		mat.set_shader_parameter("alpha_scissor", opts.alpha_scissor)
+		mat.set_shader_parameter("roughness_value", opts.roughness)
+		mat.set_shader_parameter("specular_value", opts.specular)
+		mat.set_shader_parameter("begin_distance", opts.begin_distance)
+		mat.set_shader_parameter("occlusion_strength", opts.occlusion_strength if opts.occlusion else 0.0)
+		mat.set_shader_parameter("occlusion_light_affect", opts.occlusion_light_affect if opts.occlusion else 0.0)
+		mat.set_shader_parameter("backlight", opts.backlight)
+		mat.set_shader_parameter("albedo_tint", opts.albedo_tint)
+		for k in opts.shader_params:
+			mat.set_shader_parameter(StringName(k), opts.shader_params[k])
 
 
 ## Scales each mip level's alpha so the fraction of texels at or above the cutout threshold

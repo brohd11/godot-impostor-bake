@@ -39,6 +39,8 @@ instance uniform float instance_range = 0.0;
 uniform float occlusion_strength : hint_range(0.0, 1.0) = 0.2;
 uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 0.8;
 uniform float backlight : hint_range(0.0, 1.0) = 0.5;
+// Multiplies the atlas colour (Options.albedo_tint): brightness / hue correction without a recapture.
+uniform vec4 albedo_tint : source_color = vec4(1.0);
 // TEMP diagnostics: 1 receiver without LIGHT_VERTEX, 2 caster flat depth, 3 caster ignores the
 // collapse, 4 caster off.
 uniform int debug_mode = 0;
@@ -238,7 +240,7 @@ void fragment() {
 	vec2 da = vec2(n1.b, n1.a) * v_w.x + vec2(n2.b, n2.a) * v_w.y + vec2(n3.b, n3.a) * v_w.z;
 	// the texel's real point, then its view-space position
 	vec3 pos_view = v_plane_view + v_dir_view * (da.x * 2.0 - 1.0);
-	ALBEDO = a.rgb;
+	ALBEDO = a.rgb * albedo_tint.rgb;
 	ALPHA = a.a;
 	ALPHA_SCISSOR_THRESHOLD = alpha_scissor;
 #ifdef SHADOW_CASTER

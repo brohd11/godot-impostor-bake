@@ -30,11 +30,21 @@ uniform float radius = 1.0;
 uniform sampler3D occ_tex : filter_linear, repeat_disable;
 uniform vec3 occ_origin = vec3(0.0);
 uniform float occ_extent = 1.0;
+// Cutout (card) surfaces: bend normals toward "out of the crown" (0..1), both faces alike, so crossed
+// cards shade like a crown instead of noise (card shaders often do this in their own vertex()).
+uniform float spherify = 0.0;
 vec3 to_linear(vec3 c) {
 	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
 void vertex() {
 	UV = UV * uv1_scale.xy + uv1_offset.xy;
+	if (use_cutout && spherify > 0.0) {
+		// capture world == prefab space; bend in world, back to model space
+		vec3 p = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+		vec3 out_dir = normalize(p - pivot + vec3(0.0, 0.25 * radius, 0.0));
+		vec3 nw = normalize(mat3(MODEL_MATRIX) * NORMAL);
+		NORMAL = normalize(inverse(mat3(MODEL_MATRIX)) * normalize(mix(nw, out_dir, spherify)));
+	}
 }
 void fragment() {
 	if (use_cutout) {
@@ -47,6 +57,9 @@ void fragment() {
 	// Output bytes are sRGB-encoded: values are pre-linearized so the stored bytes are exact.
 	vec3 p = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	vec3 n = normalize(NORMAL);  // view space: the frame basis (Octa.view_basis)
+	if (use_cutout && spherify > 0.0 && !FRONT_FACING) {
+		n = -n;  // Godot flips back-face normals; a bent card keeps the crown normal on both sides
+	}
 	float depth = dot(p - pivot, INV_VIEW_MATRIX[2].xyz) / radius;  // + toward the camera
 	vec3 v = vec3(n.xy * 0.5 + 0.5, clamp(depth * 0.5 + 0.5, 0.0, 1.0));
 	if (mode == 1) {
@@ -59,13 +72,21 @@ void fragment() {
 
 ## parts: [{mesh, xform, material_override?, surface_materials?}] in object space.
 ## occ: {res, dirs, extinction} to also capture the occlusion field ({} = skip).
+## cap: {supersample: 1|2 (3D render scale; the renderer filters down in linear HDR, like the MSAA
+## resolve, so the coverage-premultiplied colour stays exact), mip_bias: float
+## (viewport texture mipmap bias), materials: {source Material: capture Material}, normal_spherify: 0..1}.
 ## Returns {albedo: Image, normal: Image (view-space normal xy, depth), occlusion: Image? (RGBA8 atlases), pivot, radius} or {error}.
-static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ := {}) -> Dictionary:
+static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ := {}, cap := {}) -> Dictionary:
 	if DisplayServer.get_name() == "headless":
 		return {"error": "no renderer (headless)"}
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree == null or parts.is_empty():
 		return {"error": "no SceneTree or no parts"}
+	# Supersampling through Viewport.scaling_3d_scale (max 2): averaging the sRGB bytes on the CPU would
+	# darken partly covered texels (Dilate un-premultiplies in linear space).
+	var ss := clampi(int(cap.get("supersample", 1)), 1, 2)
+	var mip_bias := clampf(float(cap.get("mip_bias", 0.0)), -2.0, 2.0)
+	var swaps: Dictionary = cap.get("materials", {})
 	var sphere := bounding_sphere(parts)
 	var pivot: Vector3 = sphere[0]
 	var radius: float = sphere[1]
@@ -87,9 +108,13 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 		for fx in frames:
 			var vp := SubViewport.new()
 			vp.size = Vector2i(frame_px, frame_px)
+			if ss > 1:
+				vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+				vp.scaling_3d_scale = float(ss)
 			vp.world_3d = world
 			vp.transparent_bg = true
 			vp.msaa_3d = Viewport.MSAA_4X
+			vp.texture_mipmap_bias = mip_bias
 			vp.use_taa = false
 			vp.mesh_lod_threshold = 0.0
 			vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -116,6 +141,11 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 				mi.set_surface_override_material(s, mats[s])
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		views[0].add_child(mi)
+		if not swaps.is_empty():
+			for s in mi.mesh.get_surface_count():
+				var src: Material = mi.get_active_material(s)
+				if src != null and swaps.get(src) is Material:
+					mi.set_surface_override_material(s, swaps[src])
 		instances.append(mi)
 	tree.root.add_child(holder)
 	# Vertex-animated materials (foliage wind) must hold still, or the albedo and normal passes
@@ -133,6 +163,7 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 			if not cache.has(src):
 				cache[src] = _normal_material(sh, src)
 				cache[src].set_shader_parameter("pivot", pivot)
+				cache[src].set_shader_parameter("spherify", float(cap.get("normal_spherify", 0.0)))
 				cache[src].set_shader_parameter("radius", radius)
 			mi.set_surface_override_material(s, cache[src])
 		mi.material_override = null
