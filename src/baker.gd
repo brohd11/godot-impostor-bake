@@ -21,9 +21,12 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 		opts = Options.new()
 	var r = Result.new()
 	var t := {}
+	var frame_px: int = opts.frame_px
+	if opts.texel_size > 0.0:
+		frame_px = opts.frame_px_for(Capture.bounding_sphere(parts)[1])
 	r.stats["frames"] = opts.frames
-	r.stats["frame_px"] = opts.frame_px
-	r.stats["atlas"] = opts.atlas_size()
+	r.stats["frame_px"] = frame_px
+	r.stats["atlas"] = opts.frames * frame_px
 	r.stats["parts"] = parts.size()
 	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
 		r.stats["warning"] = "baked with the Compatibility renderer: colours are off; bake with Forward+ or Mobile (the result plays fine in Compatibility)"
@@ -35,7 +38,7 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	var cap_opts := {"supersample": clampi(opts.capture_supersample, 1, 2), "mip_bias": opts.capture_mip_bias,
 		"materials": opts.capture_materials, "normal_spherify": opts.normal_spherify,
 		"backlight": matched.get("backlight_color", Color.BLACK) if opts.match_material else opts.backlight_color}
-	var cap: Dictionary = await Capture.capture(parts, opts.frames, opts.frame_px, opts.hemi, occ, cap_opts)
+	var cap: Dictionary = await Capture.capture(parts, opts.frames, frame_px, opts.hemi, occ, cap_opts)
 	t["capture"] = Time.get_ticks_msec() - t0
 	r.stats["time_ms"] = t
 	if cap.has("error"):
@@ -64,7 +67,7 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	mat.set_shader_parameter("albedo_atlas", _texture(r.albedo, opts, r.stats))
 	mat.set_shader_parameter("normal_atlas", _texture(r.normal, opts, r.stats))
 	mat.set_shader_parameter("frames", float(opts.frames))
-	mat.set_shader_parameter("frame_px", float(opts.frame_px))
+	mat.set_shader_parameter("frame_px", float(frame_px))
 	mat.set_shader_parameter("hemi", opts.hemi)
 	mat.set_shader_parameter("pivot", r.pivot)
 	mat.set_shader_parameter("radius", r.radius)
@@ -124,6 +127,7 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		mat.set_shader_parameter("self_shadow_steps", opts.self_shadow_steps)
 		mat.set_shader_parameter("direct_specular", opts.direct_specular)
 		mat.set_shader_parameter("begin_distance", opts.begin_distance)
+		mat.set_shader_parameter("fade_width", opts.fade_width)
 		mat.set_shader_parameter("occlusion_strength", opts.occlusion_strength if opts.occlusion else 0.0)
 		mat.set_shader_parameter("occlusion_light_affect", opts.occlusion_light_affect if opts.occlusion else 0.0)
 		mat.set_shader_parameter("albedo_tint", opts.albedo_tint)

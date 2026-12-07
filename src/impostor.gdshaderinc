@@ -14,6 +14,9 @@
 // Shared body: included by impostor.gdshader (main) and impostor_shadow.gdshader (shadow caster).
 
 #include "res://addons/_lib/impostor_bake/src/impostor_octa.gdshaderinc"
+#include "res://addons/_lib/impostor_bake/src/godot_light.gdshaderinc"
+#define IMPOSTOR_FADE_FUNCS_ONLY
+#include "res://addons/_lib/impostor_bake/src/impostor_fade.gdshaderinc"
 
 uniform sampler2D albedo_atlas : source_color, filter_linear_mipmap, repeat_disable;
 uniform sampler2D normal_atlas : filter_linear_mipmap, repeat_disable;
@@ -28,6 +31,10 @@ uniform float specular_value : hint_range(0.0, 1.0) = 0.2;
 // Per-instance switch distance (0 = off): closer instances collapse, so a MultiMesh whose range is
 // measured to its group centre still switches each tree exactly at its own distance.
 uniform float begin_distance = 0.0;
+// Cross-fade with the mesh LOD over the fade_width metres before begin_distance (0 = hard switch): the impostor
+// dithers in with the complement of the mesh's dither (impostor_fade.gdshaderinc, same pattern, same per-tree
+// distance: instance origin to the main camera). Needs begin_distance; instance ranges begin fade_width earlier.
+uniform float fade_width = 0.0;
 // Per-instance visible range from INSTANCE_CUSTOM.xy (begin, end; distance from the main camera to
 // the instance pivot): for MultiMeshes with use_custom_data that pool instances from many cells, where
 // node visibility ranges no longer apply. end <= 0 = no end. Per node (instance uniform), so pooled
@@ -52,7 +59,7 @@ uniform int debug_mode = 0;
 varying flat vec2 v_f1;
 varying flat vec2 v_f2;
 varying flat vec2 v_f3;
-varying flat vec3 v_w;
+varying flat vec4 v_w;  // xyz = frame weights, w = mesh -> impostor cross-fade (1 = all impostor)
 varying vec2 v_uv1;
 varying vec2 v_uv2;
 varying vec2 v_uv3;
@@ -123,14 +130,21 @@ void vertex() {
 #ifdef FIELD_PLACEMENT
 	collapsed = field_empty;
 #endif
+	float imp_fade = 1.0;
 	if (begin_distance > 0.0) {
 		// main camera even in shadow passes: no shadows from impostors closer than the switch
-		vec3 pivot_world = (model * vec4(pivot, 1.0)).xyz;
-		collapsed = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, pivot_world) < begin_distance;
+		if (fade_width > 0.0) {
+			// measured like the mesh side: instance origin
+			imp_fade = imp_fade_amount(distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, model[3].xyz), begin_distance, fade_width);
+			collapsed = imp_fade <= 0.0;
+		} else {
+			vec3 pivot_world = (model * vec4(pivot, 1.0)).xyz;
+			collapsed = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, pivot_world) < begin_distance;
+		}
 	}
 	if (instance_range > 0.5) {
 		float d = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, (model * vec4(pivot, 1.0)).xyz);
-		collapsed = collapsed || d < INSTANCE_CUSTOM.x || (INSTANCE_CUSTOM.y > 0.0 && d >= INSTANCE_CUSTOM.y);
+		collapsed = collapsed || d < INSTANCE_CUSTOM.x - fade_width || (INSTANCE_CUSTOM.y > 0.0 && d >= INSTANCE_CUSTOM.y);
 	}
 #ifdef SHADOW_CASTER
 	if (debug_mode == 3) collapsed = false;
@@ -190,7 +204,7 @@ void vertex() {
 	v_f1 = f0;
 	v_f2 = min(f2, vec2(last));
 	v_f3 = min(f3, vec2(last));
-	v_w = w;
+	v_w = vec4(w, imp_fade);
 	v_uv1 = frame_uv(v_f1, p);
 	v_uv2 = frame_uv(v_f2, p);
 	v_uv3 = frame_uv(v_f3, p);
@@ -225,6 +239,9 @@ void fragment() {
 	ALBEDO = a.rgb * albedo_tint.rgb;
 	ALPHA = a.a;
 	ALPHA_SCISSOR_THRESHOLD = alpha_scissor;
+	if (v_w.w < 1.0 && imp_fade_noise(FRAGCOORD.xy) >= v_w.w) {
+		discard;  // the mesh LOD's pixel (complementary dither)
+	}
 #ifdef SHADOW_CASTER
 	vec4 clip = PROJECTION_MATRIX * vec4(pos_view, 1.0);
 	DEPTH = debug_mode == 2 ? FRAGCOORD.z : clip.z / clip.w;
@@ -248,57 +265,24 @@ void fragment() {
 }
 
 #ifndef SHADOW_CASTER
-float imp_schlick(float u) {
-	float m = clamp(1.0 - u, 0.0, 1.0);
-	float m2 = m * m;
-	return m2 * m2 * m;
-}
-
-// Godot's scene_forward_lights light_compute(), diffuse + backlight + GGX specular, for one light.
+// Godot's light_compute() terms (godot_light.gdshaderinc): diffuse + backlight + GGX specular, for one light,
+// scaled by the crown's self-shadow toward directional lights.
 void light() {
-	float ndl = dot(NORMAL, LIGHT);
-	float cndl = clamp(ndl, 0.0, 1.0);
-	float cndv = clamp(dot(NORMAL, VIEW), 1e-4, 1.0);
-	vec3 h = normalize(VIEW + LIGHT);
-	float cldh = clamp(dot(LIGHT, h), 0.0, 1.0);
-	float diffuse_nl = cndl / PI;
-	if (diffuse_burley) {
-		float fd90_m1 = 2.0 * cldh * cldh * ROUGHNESS - 0.5;
-		diffuse_nl *= (1.0 + fd90_m1 * imp_schlick(cndv)) * (1.0 + fd90_m1 * imp_schlick(cndl));
-	}
+	float diffuse_nl = gl_diffuse(NORMAL, LIGHT, VIEW, ROUGHNESS, diffuse_burley);
 	float self_k = 1.0;
 	if (use_volume && self_shadow_steps > 0 && LIGHT_IS_DIRECTIONAL) {
-		// march the density from the texel toward the light to where the ray leaves the bake sphere
 		vec3 l_obj = normalize(transpose(mat3(v_mv0, v_mv1, v_mv2)) * LIGHT);
-		vec3 q = v_pos_obj - pivot;
-		float b = dot(q, l_obj);
-		float t_exit = -b + sqrt(max(b * b - dot(q, q) + radius * radius, 0.0));
-		float ds = t_exit / float(self_shadow_steps);
-		float tau = 0.0;
-		for (int i = 0; i < self_shadow_steps; i++) {
-			vec3 s = q + l_obj * (ds * (float(i) + 0.5));
-			tau += texture(volume, s / (2.0 * radius) + 0.5).r;
-		}
-		tau *= density_max * ds / radius;
-		self_k = mix(1.0, exp(-tau), occlusion_light_affect);
+		float t = gl_volume_transmittance(volume, v_pos_obj - pivot, l_obj, radius, density_max, self_shadow_steps);
+		self_k = mix(1.0, t, occlusion_light_affect);
 	}
 	float far_k = 1.0;
 #ifdef FAR_SUN
 	far_k = LIGHT_IS_DIRECTIONAL ? v_far_sun : 1.0;
 #endif
 	vec3 k = ATTENUATION * far_k * self_k * LIGHT_COLOR;
-	DIFFUSE_LIGHT += (diffuse_nl + backlight_color * v_trans * max(1.0 / PI - diffuse_nl, 0.0)) * k;
-	if (direct_specular && cndl > 0.0) {
-		float cndh = clamp(dot(NORMAL, h), 0.0, 1.0);
-		float a = ROUGHNESS * ROUGHNESS;
-		float a2 = a * a;
-		float d = cndh * cndh * (a2 - 1.0) + 1.0;
-		float D = a2 / (PI * d * d);
-		float V = 0.5 / (cndl * sqrt(cndv * cndv * (1.0 - a2) + a2) + cndv * sqrt(cndl * cndl * (1.0 - a2) + a2));
-		float f0 = 0.16 * specular_value * specular_value;  // material specular (Godot's dielectric F0)
-		float f90 = clamp(f0 * 16.5, 0.0, 1.0);  // Godot's: dielectric foliage tops out near 0.24 at grazing
-		float F = f0 + (f90 - f0) * imp_schlick(cldh);
-		SPECULAR_LIGHT += cndl * D * V * F * SPECULAR_AMOUNT * k;  // SPECULAR_AMOUNT: the light's
+	DIFFUSE_LIGHT += (diffuse_nl + gl_backlight(backlight_color * v_trans, diffuse_nl)) * k;
+	if (direct_specular) {
+		SPECULAR_LIGHT += gl_specular(NORMAL, LIGHT, VIEW, ROUGHNESS, specular_value) * SPECULAR_AMOUNT * k;
 	}
 }
 #endif

@@ -8,6 +8,9 @@ extends RefCounted
 var frames := 13
 ## Pixels per tile; the atlas is frames * frame_px square.
 var frame_px := 128
+## Metres per atlas texel (0 = use frame_px): frame_px follows the object's size (bake sphere diameter / texel_size,
+## multiple of 4, 32..512), so small props get small atlases and big trees large ones.
+var texel_size := 0.0
 ## Hemi-octahedral (upper half only: trees, props on the ground) or full sphere.
 var hemi := true
 ## Alpha threshold for the cutout in the runtime shader.
@@ -20,6 +23,9 @@ var lossy_quality := 0.85
 ## Instances closer than this collapse in the shader (0 = off): exact per-tree switch distance
 ## even when a MultiMesh's visibility range is measured to its group centre.
 var begin_distance := 0.0
+## Dithered cross-fade with the mesh LOD over this many metres before begin_distance (0 = hard switch). The mesh
+## side needs impostor_fade.gdshaderinc and its impostor_fade instance uniform set to (begin_distance, fade_width).
+var fade_width := 0.0
 ## Rescale mip alpha so each level keeps the full-resolution cutout coverage (otherwise distant
 ## impostors turn into solid blobs as averaged alpha crosses the threshold).
 var preserve_coverage := true
@@ -92,8 +98,15 @@ func atlas_size() -> int:
 	return frames * frame_px
 
 
+## frame_px for a bake sphere of this radius (texel_size, or frame_px when it is 0).
+func frame_px_for(radius: float) -> int:
+	if texel_size <= 0.0:
+		return frame_px
+	return clampi(int(round(radius * 2.0 / texel_size / 4.0)) * 4, 32, 512)
+
+
 ## Keys that only change the runtime material (re-applied by Baker.apply_material, no recapture).
-const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "roughness", "specular", "begin_distance", "occlusion_strength",
+const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "roughness", "specular", "begin_distance", "fade_width", "occlusion_strength",
 	"occlusion_light_affect", "self_shadow_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "direct_specular", "match_material",
 	"albedo_tint", "shader", "shadow_shader", "shader_params"]
 
@@ -112,9 +125,9 @@ static func from_dict(d: Dictionary) -> RefCounted:
 
 
 func to_dict() -> Dictionary:
-	return {"frames": frames, "frame_px": frame_px, "hemi": hemi, "alpha_scissor": alpha_scissor,
+	return {"frames": frames, "frame_px": frame_px, "texel_size": texel_size, "hemi": hemi, "alpha_scissor": alpha_scissor,
 		"dilate_px": dilate_px, "texture_compression": texture_compression, "roughness": roughness,
-		"specular": specular, "begin_distance": begin_distance, "preserve_coverage": preserve_coverage,
+		"specular": specular, "begin_distance": begin_distance, "fade_width": fade_width, "preserve_coverage": preserve_coverage,
 		"occlusion": occlusion, "occlusion_res": occlusion_res, "occlusion_dirs": occlusion_dirs,
 		"occlusion_extinction": occlusion_extinction, "occlusion_strength": occlusion_strength,
 		"occlusion_light_affect": occlusion_light_affect, "self_shadow_steps": self_shadow_steps, "backlight": backlight, "backlight_color": backlight_color,
