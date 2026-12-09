@@ -59,21 +59,18 @@ uniform vec4 albedo_tint = vec4(1.0);
 // collapse, 4 caster off.
 uniform int debug_mode = 0;
 
-varying flat vec2 v_f1;
-varying flat vec2 v_f2;
+// Packed: Godot gives every varying its own slot (max 31 incl. built-ins), so small ones share.
+varying flat vec4 v_f12;  // xy = frame 1, zw = frame 2 (atlas tile coords)
 varying flat vec2 v_f3;
 varying flat vec4 v_w;  // xyz = frame weights, w = mesh -> impostor cross-fade (1 = all impostor)
 varying vec2 v_uv1;
 varying vec2 v_uv2;
 varying vec2 v_uv3;
-varying float v_trans;   // translucency of the texel
+varying vec2 v_tl;  // fragment -> light: x = translucency of the texel, y = far sun (FAR_SUN, else 1)
 varying vec3 v_pos_obj;  // the texel's point, object space
 // Optional far lighting: a shader that defines FAR_SUN(world_pos, view_dist) and FAR_AO(world_pos,
 // view_dist) before including this file gets its direct sunlight and AO scaled by them (e.g. a baked
 // sun-visibility mask past the real shadow distance, cloud shadows).
-#if defined(FAR_SUN) && !defined(SHADOW_CASTER)
-varying float v_far_sun;
-#endif
 // View-space quantities from vertex(): in fragment(), MODEL_MATRIX is the MultiMeshInstance's own
 // transform, not the instance's, so all object -> view work happens here.
 varying vec3 v_plane_view;     // the quad point on the plane through the pivot, view space
@@ -204,12 +201,11 @@ void vertex() {
 		w = vec3(1.0 - fr.y, fr.y - fr.x, fr.x);
 	}
 	vec2 f3 = f0 + vec2(1.0);
-	v_f1 = f0;
-	v_f2 = min(f2, vec2(last));
+	v_f12 = vec4(f0, min(f2, vec2(last)));
 	v_f3 = min(f3, vec2(last));
 	v_w = vec4(w, imp_fade);
-	v_uv1 = frame_uv(v_f1, p);
-	v_uv2 = frame_uv(v_f2, p);
+	v_uv1 = frame_uv(v_f12.xy, p);
+	v_uv2 = frame_uv(v_f12.zw, p);
 	v_uv3 = frame_uv(v_f3, p);
 }
 
@@ -229,8 +225,8 @@ vec3 frame_normal(vec2 frame, vec4 t) {
 }
 
 void fragment() {
-	vec2 t1 = tile_uv(v_f1, v_uv1);
-	vec2 t2 = tile_uv(v_f2, v_uv2);
+	vec2 t1 = tile_uv(v_f12.xy, v_uv1);
+	vec2 t2 = tile_uv(v_f12.zw, v_uv2);
 	vec2 t3 = tile_uv(v_f3, v_uv3);
 	vec4 a = texture(albedo_atlas, t1) * v_w.x + texture(albedo_atlas, t2) * v_w.y + texture(albedo_atlas, t3) * v_w.z;
 	vec4 n1 = texture(normal_atlas, t1);
@@ -250,17 +246,18 @@ void fragment() {
 	DEPTH = debug_mode == 2 ? FRAGCOORD.z : clip.z / clip.w;
 #else
 	LIGHT_VERTEX = debug_mode == 1 ? VERTEX : pos_view;
-	vec3 n = frame_normal(v_f1, n1) * v_w.x + frame_normal(v_f2, n2) * v_w.y + frame_normal(v_f3, n3) * v_w.z;
+	vec3 n = frame_normal(v_f12.xy, n1) * v_w.x + frame_normal(v_f12.zw, n2) * v_w.y + frame_normal(v_f3, n3) * v_w.z;
 	v_pos_obj = v_plane_obj + v_dir_obj * (da.x * 2.0 - 1.0);
 	float open = use_volume ? texture(volume, (v_pos_obj - pivot) / (2.0 * radius) + 0.5).g : 1.0;
 	AO = mix(1.0, open, occlusion_strength);
+	float far_sun_k = 1.0;
 #ifdef FAR_SUN
 	vec3 far_world = (INV_VIEW_MATRIX * vec4(pos_view, 1.0)).xyz;
 	float far_dist = length(pos_view);
-	v_far_sun = FAR_SUN(far_world, far_dist);
+	far_sun_k = FAR_SUN(far_world, far_dist);
 	AO *= FAR_AO(far_world, far_dist);
 #endif
-	v_trans = da.y;
+	v_tl = vec2(da.y, far_sun_k);
 	NORMAL = normalize(mat3(v_mv0, v_mv1, v_mv2) * n);
 	ROUGHNESS = roughness_value;
 	SPECULAR = specular_value;
@@ -280,10 +277,10 @@ void light() {
 	}
 	float far_k = 1.0;
 #ifdef FAR_SUN
-	far_k = LIGHT_IS_DIRECTIONAL ? v_far_sun : 1.0;
+	far_k = LIGHT_IS_DIRECTIONAL ? v_tl.y : 1.0;
 #endif
 	vec3 k = ATTENUATION * far_k * self_k * LIGHT_COLOR;
-	vec3 back = backlight_color * v_trans * (backlight_from_albedo ? ALBEDO : vec3(1.0));
+	vec3 back = backlight_color * v_tl.x * (backlight_from_albedo ? ALBEDO : vec3(1.0));
 	DIFFUSE_LIGHT += (diffuse_nl + gl_backlight(back, diffuse_nl)) * k;
 	if (direct_specular) {
 		SPECULAR_LIGHT += gl_specular(NORMAL, LIGHT, VIEW, ROUGHNESS, specular_value) * SPECULAR_AMOUNT * k;
