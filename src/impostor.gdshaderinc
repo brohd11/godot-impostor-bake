@@ -48,6 +48,9 @@ uniform float occlusion_strength : hint_range(0.0, 1.0) = 0.2;
 uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 0.8;
 // BACKLIGHT of the source material (Options.backlight_color * backlight): light let through from behind.
 uniform vec3 backlight_color = vec3(0.5);
+// The source's back light is albedo * backlight_color (a backlight_from_albedo uniform, matched): multiply the atlas
+// albedo in too, so it glows in the leaves' own colour.
+uniform bool backlight_from_albedo = false;
 uniform bool diffuse_burley = true;
 uniform bool direct_specular = true;
 // Multiplies the atlas colour, linear (Options.albedo_tint): brightness / hue correction without a recapture.
@@ -280,7 +283,8 @@ void light() {
 	far_k = LIGHT_IS_DIRECTIONAL ? v_far_sun : 1.0;
 #endif
 	vec3 k = ATTENUATION * far_k * self_k * LIGHT_COLOR;
-	DIFFUSE_LIGHT += (diffuse_nl + gl_backlight(backlight_color * v_trans, diffuse_nl)) * k;
+	vec3 back = backlight_color * v_trans * (backlight_from_albedo ? ALBEDO : vec3(1.0));
+	DIFFUSE_LIGHT += (diffuse_nl + gl_backlight(back, diffuse_nl)) * k;
 	if (direct_specular) {
 		SPECULAR_LIGHT += gl_specular(NORMAL, LIGHT, VIEW, ROUGHNESS, specular_value) * SPECULAR_AMOUNT * k;
 	}

@@ -224,8 +224,10 @@ static func has_hook(m: Material) -> bool:
 	return false
 
 
-## Light response of one material: {backlight_color (sRGB), roughness, specular}, each only when known.
-## BaseMaterial3D properties, or ShaderMaterial uniforms of those names.
+## Light response of one material: {backlight_color (sRGB), roughness, specular, backlight_from_albedo}, each only
+## when known. BaseMaterial3D properties, or ShaderMaterial uniforms of those names. A backlight_strength uniform
+## scales backlight_color (in linear); backlight_from_albedo (bool uniform) means the material's back light is
+## albedo * backlight_color, so the impostor multiplies its atlas albedo in too.
 static func material_props(m: Material) -> Dictionary:
 	var out := {}
 	if m is BaseMaterial3D:
@@ -235,17 +237,30 @@ static func material_props(m: Material) -> Dictionary:
 		out["specular"] = b.metallic_specular
 	elif m is ShaderMaterial and (m as ShaderMaterial).shader != null:
 		var sm := m as ShaderMaterial
+		var strength := 1.0
 		for u in sm.shader.get_shader_uniform_list():
 			var key := str(u.name)
-			if not key in ["backlight_color", "roughness", "specular"]:
+			if not key in ["backlight_color", "backlight_strength", "backlight_from_albedo", "roughness", "specular"]:
 				continue
 			var v = sm.get_shader_parameter(key)
 			if v == null:
 				v = RenderingServer.shader_get_parameter_default(sm.shader.get_rid(), key)
-			if key == "backlight_color" and v is Color:
-				out[key] = v
-			elif key != "backlight_color" and (v is float or v is int):
+			if key == "backlight_color":
+				if v is Color:
+					out[key] = v
+			elif key == "backlight_from_albedo":
+				if v is bool:
+					out[key] = v
+			elif key == "backlight_strength":
+				if v is float or v is int:
+					strength = float(v)
+			elif v is float or v is int:
 				out[key] = float(v)
+		if out.has("backlight_color") and strength != 1.0:
+			var c: Color = out["backlight_color"]
+			var l := c.srgb_to_linear() * strength
+			l.a = c.a
+			out["backlight_color"] = l.linear_to_srgb()
 	return out
 
 

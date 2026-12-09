@@ -113,16 +113,19 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		var rough: float = opts.roughness
 		var spec: float = opts.specular
 		var back: Color = opts.backlight_color
+		var back_albedo := false
 		var matched: Dictionary = mesh.get_meta(&"impostor_material", {})
 		if opts.match_material:
 			rough = matched.get("roughness", rough)
 			spec = matched.get("specular", spec)
 			back = matched.get("backlight_color", back)
+			back_albedo = bool(matched.get("backlight_from_albedo", false))
 		var back_lin: Color = back.srgb_to_linear() * float(opts.backlight)
 		mat.set_shader_parameter("alpha_scissor", opts.alpha_scissor)
 		mat.set_shader_parameter("roughness_value", clampf(rough + float(opts.specular_spread), 0.0, 1.0))
 		mat.set_shader_parameter("specular_value", clampf(spec * float(opts.specular_gain), 0.0, 1.0))
 		mat.set_shader_parameter("backlight_color", Vector3(back_lin.r, back_lin.g, back_lin.b))
+		mat.set_shader_parameter("backlight_from_albedo", back_albedo)
 		mat.set_shader_parameter("diffuse_burley", opts.diffuse_burley)
 		mat.set_shader_parameter("self_shadow_steps", opts.self_shadow_steps)
 		mat.set_shader_parameter("direct_specular", opts.direct_specular)

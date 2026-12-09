@@ -61,7 +61,8 @@ var specular_spread := 0.2
 var specular_gain := 1.65
 ## Copy backlight_color, roughness and specular from the source material (the cutout / foliage
 ## material with the most triangles, else the largest): BaseMaterial3D properties or ShaderMaterial
-## uniforms named backlight_color, roughness, specular. Stored on the mesh, re-applied by apply_material.
+## uniforms named backlight_color, roughness, specular (plus backlight_strength, scaling backlight_color, and
+## backlight_from_albedo, back light = albedo * colour). Stored on the mesh, re-applied by apply_material.
 var match_material := true
 ## Add the shadow-caster surface (per-pixel depth in shadow passes). The instance still needs
 ## cast_shadow on; without this surface an impostor casts nothing.

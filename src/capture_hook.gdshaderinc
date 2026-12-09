@@ -9,6 +9,9 @@
 //       BACKLIGHT = backlight_color.rgb;
 //       IMPOSTOR_CAPTURE(backlight_color.rgb);   // vec3(0.0) for materials without back light
 //   }
+// Leaf-coloured back light (BACKLIGHT = ALBEDO * backlight_color * backlight_strength): declare
+// `uniform bool backlight_from_albedo` and pass the colour-free part, IMPOSTOR_CAPTURE(backlight_color.rgb *
+// backlight_strength); the impostor multiplies its atlas albedo back in.
 //
 // The capture sets impostor_capture_mode on a copy of the material (0 = normal rendering, so the
 // runtime cost is one uniform branch): 1 albedo, 2 normal (view space, octahedral) + depth, 3 translucency
