@@ -39,6 +39,7 @@ uniform float fade_width = 0.0;
 // the instance pivot): for MultiMeshes with use_custom_data that pool instances from many cells, where
 // node visibility ranges no longer apply. end <= 0 = no end. Per node (instance uniform), so pooled
 // MultiMeshes share the species material: set_instance_shader_parameter("instance_range", 1.0).
+// Mode 2 uses the instance origin for both the hard switch and range, matching mesh fades.
 instance uniform float instance_range = 0.0;
 uniform sampler3D volume : filter_linear, repeat_disable;
 uniform bool use_volume = false;
@@ -131,6 +132,7 @@ void vertex() {
 	collapsed = field_empty;
 #endif
 	float imp_fade = 1.0;
+	vec3 range_anchor = instance_range > 1.5 ? model[3].xyz : (model * vec4(pivot, 1.0)).xyz;
 	if (begin_distance > 0.0) {
 		// main camera even in shadow passes: no shadows from impostors closer than the switch
 		if (fade_width > 0.0) {
@@ -138,12 +140,11 @@ void vertex() {
 			imp_fade = imp_fade_amount(distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, model[3].xyz), begin_distance, fade_width);
 			collapsed = imp_fade <= 0.0;
 		} else {
-			vec3 pivot_world = (model * vec4(pivot, 1.0)).xyz;
-			collapsed = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, pivot_world) < begin_distance;
+			collapsed = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, range_anchor) < begin_distance;
 		}
 	}
 	if (instance_range > 0.5) {
-		float d = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, (model * vec4(pivot, 1.0)).xyz);
+		float d = distance(MAIN_CAM_INV_VIEW_MATRIX[3].xyz, range_anchor);
 		collapsed = collapsed || d < INSTANCE_CUSTOM.x - fade_width || (INSTANCE_CUSTOM.y > 0.0 && d >= INSTANCE_CUSTOM.y);
 	}
 #ifdef SHADOW_CASTER
