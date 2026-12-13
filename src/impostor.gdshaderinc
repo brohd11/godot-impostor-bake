@@ -122,6 +122,9 @@ void vertex() {
 		cam_dist = length(dir);
 	}
 	dir = normalize(dir);
+	// Keep the actual pivot-to-camera ray for perspective placement. Pushing along
+	// the clamped capture direction would lift the card above the pivot on uphill views.
+	vec3 camera_dir = dir;
 	if (hemi) {
 		// below the horizon: look from the horizon in the same heading
 		vec3 h = vec3(dir.x, max(dir.y, 0.0), dir.z);
@@ -168,7 +171,7 @@ void vertex() {
 		VERTEX = pivot + p;
 	} else {
 		float k = cam_dist > radius * 1.05 ? (cam_dist - radius) / cam_dist : 0.05;
-		VERTEX = pivot + dir * radius + p * k;
+		VERTEX = pivot + camera_dir * radius + p * k;
 	}
 	mat4 mv = VIEW_MATRIX * model;  // MODEL_MATRIX includes the instance here
 	v_plane_view = (mv * vec4(pivot + p, 1.0)).xyz;

@@ -19,6 +19,8 @@ extends SceneTree
 ##                              Unbiased by anti-aliased edges mixing in the sky.
 ##   "harness_no_shadows": true  sun shadows off (lighting-model A/B without self-shadowing)
 ##   "harness_no_autolod": true  mesh_lod_threshold 0 (the mesh draws full detail, like the capture)
+##   "harness_views": [[96, -30], [150, 0]]  [distance, elevation degrees] from pivot, positive above
+##   "harness_stats": true      save the baked mesh and print bake timings and total texture memory
 ##   "harness_pitch": -90       camera straight above the pivot (harness_distance up), looking down (top view)
 ##   "harness_profile": true    with compositing: un-premultiplied luminance in 8 rings from the crown centre (out
 ##                              to the bake radius on screen), impostor / mesh per ring
@@ -92,6 +94,10 @@ func _run() -> void:
 		env.ambient_light_color = Color.WHITE
 		env.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED
 		env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	var views: Array = extra.get("harness_views", [])
+	if views.is_empty():
+		for d in ([extra.harness_distance] if extra.has("harness_distance") else DISTANCES):
+			views.append([d, 90.0 if float(extra.get("harness_pitch", 0.0)) <= -89.0 else null])
 	var rows := []
 	var sheet_rows := []
 	var table := {}  # sun name -> [lum ratio, r, g, b ratios]
@@ -162,6 +168,11 @@ func _run() -> void:
 		root.add_child(src)
 		root.add_child(imp)
 		var stem: String = path.get_file().get_basename()
+		if extra.get("harness_stats", false):
+			var err := ResourceSaver.save(r.mesh, out_dir.path_join(stem + ".res"))
+			if err != OK:
+				push_error("Could not save %s: %s" % [stem, error_string(err)])
+			print(stem, " ", r.stats, " texture bytes ", RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TEXTURE_MEM_USED))
 		r.albedo.save_png(out_dir.path_join(stem + "_albedo.png"))
 		r.normal.save_png(out_dir.path_join(stem + "_normal.png"))
 		var occ_img := r.normal.duplicate() as Image
@@ -186,12 +197,18 @@ func _run() -> void:
 		for sun_name in _suns:
 			_sun.rotation_degrees = _suns[sun_name]
 			_sun.visible = sun_name != "amb"
-			for d: float in ([float(extra.harness_distance)] if extra.has("harness_distance") else DISTANCES):
+			for view in views:
+				var d := float(view[0])
 				var center: Vector3 = r.pivot
-				if float(extra.get("harness_pitch", 0.0)) <= -89.0:
-					_cam.look_at_from_position(center + Vector3(0, d, 0), center, Vector3(0, 0, -1))
-				else:
+				var label: String = sun_name
+				if view[1] == null:
 					_cam.look_at_from_position(Vector3(center.x, 2.0, center.z + d), center, Vector3.UP)
+				else:
+					var angle := deg_to_rad(float(view[1]))
+					var axis := Vector3(0, sin(angle), cos(angle))
+					_cam.look_at_from_position(center + axis * d, center, Vector3(0, cos(angle), -sin(angle)))
+					if extra.has("harness_views"):
+						label += "@%sm/%sdeg" % [d, view[1]]
 				if extra.get("harness_profile", false):
 					await RenderingServer.frame_post_draw
 					# viewport coordinates; _composite scales them to the shot's size
@@ -222,9 +239,9 @@ func _run() -> void:
 				var cov: float = float(si.n) / maxf(sm.n, 1.0)
 				var rgb: Vector3 = si.rgb / sm.rgb.max(Vector3.ONE * 1e-6)
 				var look: float = si.get("look", 0.0) / maxf(sm.get("look", 0.0), 1e-6)
-				table["%s|%s" % [stem, sun_name]] = [lum, rgb.x, rgb.y, rgb.z, cov, look]
+				table["%s|%s" % [stem, label]] = [lum, rgb.x, rgb.y, rgb.z, cov, look]
 				if sm.has("rings"):
-					var line := "rings %-9s imp/mesh:" % sun_name
+					var line := "rings %-9s imp/mesh:" % label
 					var ml := "  mesh lum:"
 					var il := "  imp lum:"
 					for k in 8:
@@ -236,7 +253,7 @@ func _run() -> void:
 						ml += " %6.4f" % m_l
 						il += " %6.4f" % i_l
 					rows.append(line + ml + il)
-				rows.append("%-28s %-9s %4dm  lum mesh %.4f imp %.4f  ratio %.2f  coverage %.2f | vs LOD0: lum %.2f cov %.2f" % [stem, sun_name, d, sm.lum, si.lum, lum, cov, si.lum / maxf(s0.lum, 1e-6), float(si.n) / maxf(s0.n, 1.0)])
+				rows.append("%-28s %-9s %4dm  lum mesh %.4f imp %.4f  ratio %.2f  coverage %.2f | vs LOD0: lum %.2f cov %.2f" % [stem, label, d, sm.lum, si.lum, lum, cov, si.lum / maxf(s0.lum, 1e-6), float(si.n) / maxf(s0.n, 1.0)])
 				var cpx := _cam.unproject_position(center) * (Vector2(m.get_size()) / root.get_viewport().get_visible_rect().size)
 				if rows.size() == 1: m.save_png(out_dir.path_join("full_mesh.png")); _crop(m, cpx).save_png(out_dir.path_join("crop0.png"))
 				sheet_rows.append([_crop(m, cpx), _crop(i, cpx)])
@@ -256,9 +273,9 @@ func _run() -> void:
 		print("worst |lum ratio - 1|: %.3f" % worst)
 		var f := FileAccess.open(out_dir.path_join("sweep.json"), FileAccess.WRITE)
 		f.store_string(JSON.stringify(table, "\t"))
-	# 4 cases per row (sun x distance), each mesh | impostor, crops scaled 3x
+	# One row per prefab, with a mesh | impostor pair for each sun and view.
 	var s := _crop_half * 2 * (3 if _crop_half <= 64 else 1)
-	var per := _suns.size() * DISTANCES.size()
+	var per := _suns.size() * views.size()
 	var nrows := ceili(sheet_rows.size() / float(per))
 	var sheet := Image.create_empty(s * 2 * per, s * nrows, false, Image.FORMAT_RGBA8)
 	for k in sheet_rows.size():
