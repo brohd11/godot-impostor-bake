@@ -54,6 +54,13 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	var tr_img: Image = await Dilate.dilate(cap.translucency, opts.dilate_px)
 	Capture.copy_alpha(tr_img, r.normal, 0)
 	r.stats["hooked_materials"] = cap.hooked
+	r.stats["auto_hooked_materials"] = cap.get("auto_hooked", 0)
+	var surface: Dictionary = cap.get("surface", {})
+	r.stats["surface"] = surface
+	# Texture-driven response (auto-hooked shaders): the captured means stand in for unmatched uniforms.
+	for k in ["roughness", "specular"]:
+		if surface.has(k) and not matched.has(k):
+			matched[k] = surface[k]
 	t["dilate"] = Time.get_ticks_msec() - t0
 	r.pivot = cap.pivot
 	r.radius = cap.radius
@@ -71,6 +78,7 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	mat.set_shader_parameter("frames", float(opts.frames))
 	mat.set_shader_parameter("frame_px", float(frame_px))
 	mat.set_shader_parameter("hemi", opts.hemi)
+	mat.set_shader_parameter("texture_ao", float(surface.get("ao", 1.0)))
 	mat.set_shader_parameter("pivot", r.pivot)
 	mat.set_shader_parameter("radius", r.radius)
 	var vol: Dictionary = cap.volume
@@ -129,6 +137,7 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		mat.set_shader_parameter("backlight_color", Vector3(back_lin.r, back_lin.g, back_lin.b))
 		mat.set_shader_parameter("backlight_from_albedo", back_albedo)
 		mat.set_shader_parameter("diffuse_burley", opts.diffuse_burley)
+		mat.set_shader_parameter("back_face_mix", opts.back_face_mix)
 		mat.set_shader_parameter("self_shadow_steps", opts.self_shadow_steps)
 		mat.set_shader_parameter("parallax_steps", opts.parallax_steps)
 		mat.set_shader_parameter("direct_specular", opts.direct_specular)
@@ -136,7 +145,9 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		mat.set_shader_parameter("fade_width", opts.fade_width)
 		mat.set_shader_parameter("occlusion_strength", opts.occlusion_strength if opts.occlusion else 0.0)
 		mat.set_shader_parameter("occlusion_light_affect", opts.occlusion_light_affect if opts.occlusion else 0.0)
-		mat.set_shader_parameter("albedo_tint", opts.albedo_tint)
+		# A Color would be converted sRGB -> linear on upload; the option is a linear multiplier.
+		var tint: Color = opts.albedo_tint
+		mat.set_shader_parameter("albedo_tint", Vector4(tint.r, tint.g, tint.b, tint.a))
 		for k in opts.shader_params:
 			mat.set_shader_parameter(StringName(k), opts.shader_params[k])
 
@@ -173,6 +184,8 @@ static func _is_cutout(m: Material) -> bool:
 	if m is BaseMaterial3D:
 		return (m as BaseMaterial3D).transparency != BaseMaterial3D.TRANSPARENCY_DISABLED
 	if m is ShaderMaterial and (m as ShaderMaterial).shader != null:
+		if (m as ShaderMaterial).shader.code.contains("ALPHA_SCISSOR_THRESHOLD"):
+			return true
 		for u in (m as ShaderMaterial).shader.get_shader_uniform_list():
 			if str(u.name) == "alpha_scissor_threshold":
 				return true

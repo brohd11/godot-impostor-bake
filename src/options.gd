@@ -47,6 +47,10 @@ var occlusion_light_affect := 0.8
 var parallax_steps := 1
 ## March steps toward the light per pixel (runtime, 3D texture taps). 0 = no self-shadow.
 var self_shadow_steps := 6
+## Two-sided card foliage, runtime (0..1): share of each texel's diffuse lit with its normal reversed. Dense crossed
+## cards mix front and back faces in every texel; the mesh averages their light, the atlas averages their normals
+## (toward the camera), so back-lit impostors go dark and front-lit ones bright. Fit with test_impostor_lit sweeps.
+var back_face_mix := 0.0
 ## Light let through from behind, as the source material's BACKLIGHT (sRGB colour, like the material
 ## property): Godot adds backlight_color * (1/PI - diffuse) per light, so foliage with a white backlight
 ## is lit from every side. Taken from the source material when match_material finds one.
@@ -111,7 +115,7 @@ func frame_px_for(radius: float) -> int:
 
 ## Keys that only change the runtime material (re-applied by Baker.apply_material, no recapture).
 const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "roughness", "specular", "begin_distance", "fade_width", "occlusion_strength",
-	"occlusion_light_affect", "self_shadow_steps", "parallax_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "direct_specular", "match_material",
+	"occlusion_light_affect", "self_shadow_steps", "parallax_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "back_face_mix", "direct_specular", "match_material",
 	"albedo_tint", "shader", "shadow_shader", "shader_params"]
 
 
@@ -135,7 +139,7 @@ func to_dict() -> Dictionary:
 		"occlusion": occlusion, "occlusion_res": occlusion_res, "occlusion_dirs": occlusion_dirs,
 		"occlusion_extinction": occlusion_extinction, "occlusion_strength": occlusion_strength,
 		"occlusion_light_affect": occlusion_light_affect, "self_shadow_steps": self_shadow_steps, "parallax_steps": parallax_steps, "backlight": backlight, "backlight_color": backlight_color,
-		"diffuse_burley": diffuse_burley, "direct_specular": direct_specular, "specular_spread": specular_spread,
+		"diffuse_burley": diffuse_burley, "back_face_mix": back_face_mix, "direct_specular": direct_specular, "specular_spread": specular_spread,
 		"specular_gain": specular_gain, "match_material": match_material,
 		"cast_shadows": cast_shadows,
 		"albedo_tint": albedo_tint, "capture_supersample": capture_supersample, "capture_mip_bias": capture_mip_bias,

@@ -6,7 +6,8 @@ extends RefCounted
 ## card foliage keeps normals facing away from the camera) + depth toward the frame camera (B, pivot-relative, radius units mapped to 0..1),
 ## pass 3 = translucency (R: back-light strength relative to the impostor's backlight colour).
 ## Materials using capture_hook.gdshaderinc are drawn through their own shader in every pass (exact
-## cutout, normals, back light). Others: pass 1 renders the real material under white ambient with a linear
+## cutout, normals, back light). Shader materials without it are hooked automatically when their code allows
+## (auto_hook_shader: a capture-only copy with the hook inserted). Others: pass 1 renders the real material under white ambient with a linear
 ## tonemap (colour = albedo), passes 2 and 3 use an override shader that mirrors the alpha cutout, with
 ## the translucency taken per material (BaseMaterial3D backlight, or a backlight_color uniform).
 ## The occlusion option builds the self-shadowing volume (occlusion.gd density_volume) instead of a pass. Coroutine (awaits rendered frames); needs a renderer.
@@ -26,7 +27,8 @@ uniform float base_alpha = 1.0;
 uniform bool use_vertex_alpha = false;
 uniform vec3 uv1_scale = vec3(1.0);
 uniform vec3 uv1_offset = vec3(0.0);
-// 0 = view-space normal xy + depth, 1 = translucency (grey)
+// 0 = view-space normal xy + depth, 1 = translucency (grey), 2 = surface response (AO 1: the albedo pass already
+// has the material's AO, since it renders the real material under white ambient; roughness / specular unknown: 0)
 uniform int mode = 0;
 uniform vec3 pivot = vec3(0.0);
 uniform float radius = 1.0;
@@ -72,6 +74,8 @@ void fragment() {
 	vec3 v = vec3(oct_enc(n), clamp(depth * 0.5 + 0.5, 0.0, 1.0));
 	if (mode == 1) {
 		v = vec3(translucency);
+	} else if (mode == 2) {
+		v = vec3(1.0, 0.0, 0.0);
 	}
 	ALBEDO = to_linear(v);
 }
@@ -170,6 +174,7 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 	var sh := Shader.new()
 	sh.code = NORMAL_SHADER
 	var hooked := {}
+	var auto_hooked := 0
 	var overrides := {}
 	var sources := []  # per instance: [Material per surface]
 	for mi in instances:
@@ -185,6 +190,14 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 				h.set_shader_parameter("impostor_radius", radius)
 				h.set_shader_parameter("impostor_backlight_ref", back_ref if back_ref > 1e-4 else -1.0)
 				hooked[src] = h
+			elif auto_hook_shader(src) != null:
+				var h := auto_hook_material(src as ShaderMaterial)
+				h.set_shader_parameter("impostor_pivot", pivot)
+				h.set_shader_parameter("impostor_radius", radius)
+				h.set_shader_parameter("impostor_backlight_ref", AUTO_BACKLIGHT_REF)
+				h.set_shader_parameter("impostor_backlight_ratio", true)
+				hooked[src] = h
+				auto_hooked += 1
 			else:
 				var m := _normal_material(sh, src)
 				m.set_shader_parameter("pivot", pivot)
@@ -201,6 +214,7 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 	var albedo := await _run_pass(instances, sources, hooked, overrides, 1, frames, frame_px, views)
 	var normal := await _run_pass(instances, sources, hooked, overrides, 2, frames, frame_px, views)
 	var translucency := await _run_pass(instances, sources, hooked, overrides, 3, frames, frame_px, views)
+	var ao_img := await _run_pass(instances, sources, hooked, overrides, 4, frames, frame_px, views) if not hooked.is_empty() else null
 	var volume := {}
 	if not occ.is_empty():
 		volume = Occlusion.density_volume(parts, pivot, radius, int(occ.get("res", 32)), int(occ.get("dirs", 32)), float(occ.get("extinction", 1.0)))
@@ -210,7 +224,122 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 	# The normal atlas keeps its own coverage here (needed to un-premultiply it); the baker puts the
 	# translucency into its alpha afterwards (copy_alpha).
 	return {"albedo": albedo, "normal": normal, "translucency": translucency, "volume": volume,
-		"hooked": hooked.size(), "pivot": pivot, "radius": radius}
+		"hooked": hooked.size(), "auto_hooked": auto_hooked, "surface": _mean_surface(ao_img), "pivot": pivot, "radius": radius}
+
+
+## Coverage-weighted means of the surface-response pass (premultiplied by MSAA coverage over a transparent
+## background): the 1x1 mip holds mean colour and mean alpha. {ao, roughness, specular}; ao only (1) without the pass.
+## Roughness / specular are left out when the pass covered no hooked surface (unhooked ones write 0 there).
+static func _mean_surface(img: Image) -> Dictionary:
+	if img == null:
+		return {"ao": 1.0}
+	var m := img.duplicate() as Image
+	m.generate_mipmaps()
+	var c := m.get_mipmap_offset(m.get_mipmap_count())
+	var d := m.get_data()
+	var a := float(d[c + 3])
+	if a <= 0.0:
+		return {"ao": 1.0}
+	var out := {"ao": clampf(d[c] / a, 0.0, 1.0)}
+	if d[c + 1] > 0:
+		out["roughness"] = clampf(d[c + 1] / a, 0.0, 1.0)
+		out["specular"] = clampf(d[c + 2] / a, 0.0, 1.0)
+	return out
+
+
+## Back light / albedo luminance that maps to translucency 1 for automatically hooked shaders. The impostor's
+## back light is then albedo * AUTO_BACKLIGHT_REF * translucency (material_props matches it so).
+const AUTO_BACKLIGHT_REF := 8.0
+const HOOK_INCLUDE := "#include \"res://addons/_lib/impostor_bake/src/capture_hook.gdshaderinc\""
+
+static var _auto_cache := {}  # source Shader -> capture copy (Shader) or null when it can't be hooked
+
+
+## Capture-only copy of a hookless spatial shader material's shader with the hook inserted: the include after
+## shader_type / render_mode, IMPOSTOR_CAPTURE_AUTO at the end of fragment(), and TIME = 0 (every pass sees
+## the same vertex animation pose). Null when the material is no ShaderMaterial, already hooked, or the code
+## doesn't allow it (no fragment(), an early return in it, relative includes, or the copy fails to compile).
+static func auto_hook_shader(m: Material) -> Shader:
+	var sm := m as ShaderMaterial
+	if sm == null or sm.shader == null or has_hook(sm):
+		return null
+	var src := sm.shader
+	if _auto_cache.has(src):
+		return _auto_cache[src]
+	var out: Shader = null
+	var code := _hooked_code(src.code)
+	if not code.is_empty():
+		var sh := Shader.new()
+		sh.code = code
+		for u in sh.get_shader_uniform_list():
+			if str(u.name) == "impostor_capture_mode":
+				out = sh
+				break
+	_auto_cache[src] = out
+	return out
+
+
+## A copy of the source material on its auto-hooked shader (shader first, then every parameter).
+static func auto_hook_material(src: ShaderMaterial) -> ShaderMaterial:
+	var h := ShaderMaterial.new()
+	h.shader = auto_hook_shader(src)
+	h.render_priority = src.render_priority
+	for u in src.shader.get_shader_uniform_list():
+		var v = src.get_shader_parameter(u.name)
+		if v != null:
+			h.set_shader_parameter(u.name, v)
+	return h
+
+
+static func _hooked_code(code: String) -> String:
+	var re := RegEx.create_from_string("(?m)^\\s*shader_type\\s+spatial\\s*;")
+	var head := re.search(code)
+	if head == null or code.contains("impostor_capture_mode"):
+		return ""
+	if RegEx.create_from_string("#include\\s+\"(?!res://)").search(code) != null:
+		return ""  # relative includes don't resolve from a pathless copy
+	var at := head.get_end()
+	var rm := RegEx.create_from_string("(?m)^\\s*render_mode[^;]*;").search(code, at)
+	if rm != null and code.substr(at, rm.get_start() - at).strip_edges().is_empty():
+		at = rm.get_end()
+	var frag := RegEx.create_from_string("void\\s+fragment\\s*\\(\\s*\\)\\s*\\{").search(code)
+	if frag == null:
+		return ""
+	var close := _matching_brace(code, frag.get_end() - 1)
+	if close < 0:
+		return ""
+	var body := code.substr(frag.get_end(), close - frag.get_end())
+	if RegEx.create_from_string("\\breturn\\b").search(body) != null:
+		return ""
+	var out := code.substr(0, close) + "\tIMPOSTOR_CAPTURE_AUTO(0);\n" + code.substr(close)
+	out = out.substr(0, at) + "\n" + HOOK_INCLUDE + "\n" + out.substr(at)
+	return RegEx.create_from_string("\\bTIME\\b").sub(out, "0.0", true)
+
+
+## Index of the brace closing the one at `open`, skipping comments; -1 if unbalanced.
+static func _matching_brace(code: String, open: int) -> int:
+	var depth := 0
+	var i := open
+	var n := code.length()
+	while i < n:
+		var c := code[i]
+		if c == "/" and i + 1 < n and code[i + 1] == "/":
+			i = code.find("\n", i)
+			if i < 0:
+				return -1
+		elif c == "/" and i + 1 < n and code[i + 1] == "*":
+			i = code.find("*/", i + 2)
+			if i < 0:
+				return -1
+			i += 1
+		elif c == "{":
+			depth += 1
+		elif c == "}":
+			depth -= 1
+			if depth == 0:
+				return i
+		i += 1
+	return -1
 
 
 ## Whether a material is drawn through its own shader in the capture (capture_hook.gdshaderinc).
@@ -235,6 +364,11 @@ static func material_props(m: Material) -> Dictionary:
 		out["backlight_color"] = b.backlight if b.backlight_enabled else Color.BLACK
 		out["roughness"] = b.roughness
 		out["specular"] = b.metallic_specular
+	elif auto_hook_shader(m) != null:
+		# Auto-hooked: the back light is captured per texel relative to the albedo (impostor_backlight_ratio).
+		if (m as ShaderMaterial).shader.code.contains("BACKLIGHT"):
+			out["backlight_color"] = Color(AUTO_BACKLIGHT_REF, AUTO_BACKLIGHT_REF, AUTO_BACKLIGHT_REF).linear_to_srgb()
+			out["backlight_from_albedo"] = true
 	elif m is ShaderMaterial and (m as ShaderMaterial).shader != null:
 		var sm := m as ShaderMaterial
 		var strength := 1.0

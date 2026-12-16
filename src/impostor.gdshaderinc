@@ -49,6 +49,8 @@ uniform bool use_volume = false;
 uniform float density_max = 1.0;      // R * density_max = extinction per bake radius
 uniform int self_shadow_steps = 6;
 uniform float occlusion_strength : hint_range(0.0, 1.0) = 0.2;
+// Mean ambient occlusion of the source materials (captured, Capture._mean_ao): the atlas albedo has none.
+uniform float texture_ao : hint_range(0.0, 1.0) = 1.0;
 uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 0.8;
 // BACKLIGHT of the source material (Options.backlight_color * backlight): light let through from behind.
 uniform vec3 backlight_color = vec3(0.5);
@@ -56,6 +58,10 @@ uniform vec3 backlight_color = vec3(0.5);
 // albedo in too, so it glows in the leaves' own colour.
 uniform bool backlight_from_albedo = false;
 uniform bool diffuse_burley = true;
+// Two-sided card foliage (Options.back_face_mix): share of each texel's diffuse lit as if its normal were reversed.
+// Dense crossed cards put front and back faces into every atlas texel; the mesh lights each and averages the light,
+// the impostor averages the normals (toward the camera) first and loses the light reaching the far faces.
+uniform float back_face_mix : hint_range(0.0, 1.0) = 0.0;
 uniform bool direct_specular = true;
 // Multiplies the atlas colour, linear (Options.albedo_tint): brightness / hue correction without a recapture.
 uniform vec4 albedo_tint = vec4(1.0);
@@ -293,7 +299,7 @@ void fragment() {
 	vec3 n = frame_normal(b1, n1) * v_w.x + frame_normal(b2, n2) * v_w.y + frame_normal(b3, n3) * v_w.z;
 	v_pos_obj = v_plane_obj + v_dir_obj * s;
 	float open = use_volume ? texture(volume, (v_pos_obj - pivot) / (2.0 * radius) + 0.5).g : 1.0;
-	AO = mix(1.0, open, occlusion_strength);
+	AO = mix(1.0, open, occlusion_strength) * texture_ao;
 	float far_sun_k = 1.0;
 #ifdef FAR_SUN
 	vec3 far_world = (INV_VIEW_MATRIX * vec4(pos_view, 1.0)).xyz;
@@ -313,6 +319,10 @@ void fragment() {
 // scaled by the crown's self-shadow toward directional lights.
 void light() {
 	float diffuse_nl = gl_diffuse(NORMAL, LIGHT, VIEW, ROUGHNESS, diffuse_burley);
+	float diffuse_2s = diffuse_nl;
+	if (back_face_mix > 0.0) {
+		diffuse_2s = mix(diffuse_nl, gl_diffuse(-NORMAL, LIGHT, VIEW, ROUGHNESS, diffuse_burley), back_face_mix);
+	}
 	float self_k = 1.0;
 	if (use_volume && self_shadow_steps > 0 && LIGHT_IS_DIRECTIONAL) {
 		vec3 l_obj = normalize(transpose(mat3(v_mv0, v_mv1, v_mv2)) * LIGHT);
@@ -325,7 +335,7 @@ void light() {
 #endif
 	vec3 k = ATTENUATION * far_k * self_k * LIGHT_COLOR;
 	vec3 back = backlight_color * v_tl.x * (backlight_from_albedo ? ALBEDO : vec3(1.0));
-	DIFFUSE_LIGHT += (diffuse_nl + gl_backlight(back, diffuse_nl)) * k;
+	DIFFUSE_LIGHT += (diffuse_2s + gl_backlight(back, diffuse_nl)) * k;
 	if (direct_specular) {
 		SPECULAR_LIGHT += gl_specular(NORMAL, LIGHT, VIEW, ROUGHNESS, specular_value) * SPECULAR_AMOUNT * k;
 	}
