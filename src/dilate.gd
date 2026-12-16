@@ -12,6 +12,9 @@ shader_type canvas_item;
 render_mode blend_disabled, unshaded;
 uniform sampler2D src : filter_nearest, repeat_disable;
 uniform int radius = 8;
+// Texels nothing covered within radius get this colour when fill_empty (alpha kept).
+uniform bool fill_empty = false;
+uniform vec4 empty_color = vec4(0.0);
 vec3 to_linear(vec3 c) {
 	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
@@ -43,14 +46,15 @@ void fragment() {
 				}
 			}
 		}
-		c.rgb = col;
+		c.rgb = fill_empty && best > 1e8 && c.a <= 0.0 ? empty_color.rgb : col;
 	}
 	COLOR = c;
 }
 """
 
 
-static func dilate(img: Image, radius: int) -> Image:
+## empty: colour (raw bytes / 255) for texels with no covered texel within radius; null keeps black.
+static func dilate(img: Image, radius: int, empty: Variant = null) -> Image:
 	if radius <= 0 or DisplayServer.get_name() == "headless":
 		return img
 	var tree := Engine.get_main_loop() as SceneTree
@@ -67,6 +71,9 @@ static func dilate(img: Image, radius: int) -> Image:
 	mat.shader = sh
 	mat.set_shader_parameter("src", ImageTexture.create_from_image(img))
 	mat.set_shader_parameter("radius", radius)
+	if empty is Color:
+		mat.set_shader_parameter("fill_empty", true)
+		mat.set_shader_parameter("empty_color", empty)
 	rect.material = mat
 	vp.add_child(rect)
 	tree.root.add_child(vp)

@@ -46,7 +46,9 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 		return r
 	t0 = Time.get_ticks_msec()
 	r.albedo = await Dilate.dilate(cap.albedo, opts.dilate_px)
-	r.normal = await Dilate.dilate(cap.normal, opts.dilate_px)
+	# Empty texels: normal facing the frame camera at pivot depth (B 0.5) instead of the back of the sphere
+	# (B 0), so the shader's parallax step and the mips near the silhouette don't pull toward the far side.
+	r.normal = await Dilate.dilate(cap.normal, opts.dilate_px, Color(0.5, 0.5, 0.5, 0.0))
 	# Normal atlas: RG = view-space normal xy, B = depth, A = translucency (share of the back light).
 	# Coverage lives in the albedo alpha.
 	var tr_img: Image = await Dilate.dilate(cap.translucency, opts.dilate_px)
@@ -128,6 +130,7 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		mat.set_shader_parameter("backlight_from_albedo", back_albedo)
 		mat.set_shader_parameter("diffuse_burley", opts.diffuse_burley)
 		mat.set_shader_parameter("self_shadow_steps", opts.self_shadow_steps)
+		mat.set_shader_parameter("parallax_steps", opts.parallax_steps)
 		mat.set_shader_parameter("direct_specular", opts.direct_specular)
 		mat.set_shader_parameter("begin_distance", opts.begin_distance)
 		mat.set_shader_parameter("fade_width", opts.fade_width)

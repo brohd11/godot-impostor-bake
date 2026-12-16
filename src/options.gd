@@ -42,6 +42,9 @@ var occlusion_strength := 0.2
 ## 0..1: how much the marched transmittance toward each light darkens it: the crown shadowing itself. With
 ## cast_shadows the impostor also receives its own shadow-map shadow; use a lower value then.
 var occlusion_light_affect := 0.8
+## Depth taps per frame (runtime) that move each of the three blended views to where the view ray meets
+## its baked surface. 0 = plain plane projection (the views ghost into a blur between frames).
+var parallax_steps := 1
 ## March steps toward the light per pixel (runtime, 3D texture taps). 0 = no self-shadow.
 var self_shadow_steps := 6
 ## Light let through from behind, as the source material's BACKLIGHT (sRGB colour, like the material
@@ -108,7 +111,7 @@ func frame_px_for(radius: float) -> int:
 
 ## Keys that only change the runtime material (re-applied by Baker.apply_material, no recapture).
 const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "roughness", "specular", "begin_distance", "fade_width", "occlusion_strength",
-	"occlusion_light_affect", "self_shadow_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "direct_specular", "match_material",
+	"occlusion_light_affect", "self_shadow_steps", "parallax_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "direct_specular", "match_material",
 	"albedo_tint", "shader", "shadow_shader", "shader_params"]
 
 
@@ -131,7 +134,7 @@ func to_dict() -> Dictionary:
 		"specular": specular, "begin_distance": begin_distance, "fade_width": fade_width, "preserve_coverage": preserve_coverage,
 		"occlusion": occlusion, "occlusion_res": occlusion_res, "occlusion_dirs": occlusion_dirs,
 		"occlusion_extinction": occlusion_extinction, "occlusion_strength": occlusion_strength,
-		"occlusion_light_affect": occlusion_light_affect, "self_shadow_steps": self_shadow_steps, "backlight": backlight, "backlight_color": backlight_color,
+		"occlusion_light_affect": occlusion_light_affect, "self_shadow_steps": self_shadow_steps, "parallax_steps": parallax_steps, "backlight": backlight, "backlight_color": backlight_color,
 		"diffuse_burley": diffuse_burley, "direct_specular": direct_specular, "specular_spread": specular_spread,
 		"specular_gain": specular_gain, "match_material": match_material,
 		"cast_shadows": cast_shadows,

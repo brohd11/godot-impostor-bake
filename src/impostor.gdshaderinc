@@ -1,7 +1,8 @@
 // Octahedral impostor. One quad per instance, rebuilt facing the viewer in object space, so it
 // works on MeshInstance3D and MultiMeshInstance3D alike (MODEL_MATRIX carries the instance).
 // The three captured views nearest the view direction are blended (barycentric in the grid
-// cell). Each frame is sampled by projecting the quad point onto that frame's capture plane.
+// cell). Each frame is sampled where the view ray meets that frame's baked depth (parallax_steps):
+// projecting the bare quad point onto each capture plane would ghost the three views into a blur.
 // Normal atlas per frame: RG = normal in that frame's view space (octahedral, full sphere), B = depth
 // toward the frame camera (pivot-relative, radius units), A = translucency (share of backlight_color:
 // leaves 1, bark 0).
@@ -26,6 +27,8 @@ uniform bool hemi = true;
 uniform vec3 pivot = vec3(0.0);
 uniform float radius = 1.0;
 uniform float alpha_scissor : hint_range(0.0, 1.0) = 0.5;
+// Depth taps per frame to find where the view ray meets that frame's surface (0 = plane projection only).
+uniform int parallax_steps : hint_range(0, 3) = 1;
 uniform float roughness_value : hint_range(0.0, 1.0) = 0.9;
 uniform float specular_value : hint_range(0.0, 1.0) = 0.2;
 // Per-instance switch distance (0 = off): closer instances collapse, so a MultiMesh whose range is
@@ -64,9 +67,6 @@ uniform int debug_mode = 0;
 varying flat vec4 v_f12;  // xy = frame 1, zw = frame 2 (atlas tile coords)
 varying flat vec2 v_f3;
 varying flat vec4 v_w;  // xyz = frame weights, w = mesh -> impostor cross-fade (1 = all impostor)
-varying vec2 v_uv1;
-varying vec2 v_uv2;
-varying vec2 v_uv3;
 varying vec2 v_tl;  // fragment -> light: x = translucency of the texel, y = far sun (FAR_SUN, else 1)
 varying vec3 v_pos_obj;  // the texel's point, object space
 // Optional far lighting: a shader that defines FAR_SUN(world_pos, view_dist) and FAR_AO(world_pos,
@@ -94,9 +94,8 @@ mat3 view_basis(vec3 d) {
 	return imp_view_basis(d);
 }
 
-vec2 frame_uv(vec2 frame, vec3 p) {
-	mat3 b = view_basis(octa_decode(frame / max(frames - 1.0, 1.0)));
-	return vec2(dot(p, b[0]), -dot(p, b[1])) / (2.0 * radius) + 0.5;
+mat3 frame_basis(vec2 frame) {
+	return view_basis(octa_decode(frame / max(frames - 1.0, 1.0)));
 }
 
 // Placement hook: a shader that defines FIELD_PLACEMENT(empty) before including this file builds each
@@ -208,9 +207,6 @@ void vertex() {
 	v_f12 = vec4(f0, min(f2, vec2(last)));
 	v_f3 = min(f3, vec2(last));
 	v_w = vec4(w, imp_fade);
-	v_uv1 = frame_uv(v_f12.xy, p);
-	v_uv2 = frame_uv(v_f12.zw, p);
-	v_uv3 = frame_uv(v_f3, p);
 }
 
 vec2 tile_uv(vec2 frame, vec2 uv) {
@@ -219,8 +215,7 @@ vec2 tile_uv(vec2 frame, vec2 uv) {
 }
 
 // Frame-space normal (RG, octahedral) to object space through that frame's capture basis.
-vec3 frame_normal(vec2 frame, vec4 t) {
-	mat3 b = view_basis(octa_decode(frame / max(frames - 1.0, 1.0)));
+vec3 frame_normal(mat3 b, vec4 t) {
 	vec2 f = t.rg * 2.0 - 1.0;
 	vec3 n = vec3(f, 1.0 - abs(f.x) - abs(f.y));
 	float k = clamp(-n.z, 0.0, 1.0);
@@ -228,17 +223,62 @@ vec3 frame_normal(vec2 frame, vec4 t) {
 	return b * normalize(n);
 }
 
+// The view ray is p + d * s (radius units, pivot-relative; s toward the camera, the quad plane at 0). In
+// frame b it projects to tile uv (pf.xy + df.xy * s) * 0.5 + 0.5 at depth pf.z + df.z * s.
+vec2 frame_proj(mat3 b, vec3 p, vec3 d, float s) {
+	vec3 q = p + d * s;
+	return vec2(dot(q, b[0]), -dot(q, b[1])) * 0.5 + 0.5;
+}
+
+// s where the ray reaches depth bz (B, 0..1) of frame b: that frame's surface along the ray.
+float frame_s(mat3 b, vec3 p, vec3 d, float bz) {
+	return (bz * 2.0 - 1.0 - dot(p, b[2])) / max(dot(d, b[2]), 0.2);
+}
+
 void fragment() {
-	vec2 t1 = tile_uv(v_f12.xy, v_uv1);
-	vec2 t2 = tile_uv(v_f12.zw, v_uv2);
-	vec2 t3 = tile_uv(v_f3, v_uv3);
-	vec4 a = texture(albedo_atlas, t1) * v_w.x + texture(albedo_atlas, t2) * v_w.y + texture(albedo_atlas, t3) * v_w.z;
-	vec4 n1 = texture(normal_atlas, t1);
-	vec4 n2 = texture(normal_atlas, t2);
-	vec4 n3 = texture(normal_atlas, t3);
-	vec2 da = vec2(n1.b, n1.a) * v_w.x + vec2(n2.b, n2.a) * v_w.y + vec2(n3.b, n3.a) * v_w.z;
+	vec3 p = (v_plane_obj - pivot) / radius;
+	vec3 d = v_dir_obj / radius;
+	mat3 b1 = frame_basis(v_f12.xy);
+	mat3 b2 = frame_basis(v_f12.zw);
+	mat3 b3 = frame_basis(v_f3);
+	// mip from the plane projection: the parallax uv jumps at depth edges and would pick tiny mips there
+	vec2 base = vec2(dot(p, b1[0]), -dot(p, b1[1])) * 0.5 / frames;
+	vec2 gx = dFdx(base);
+	vec2 gy = dFdy(base);
+	// Parallax: find where the ray meets the surface in the heaviest frame (one dependent depth tap per step),
+	// then sample all three frames at that one 3D point, so they line up instead of ghosting.
+	vec2 fd = v_f12.xy;
+	mat3 bd = b1;
+	if (v_w.y > v_w.x && v_w.y >= v_w.z) {
+		fd = v_f12.zw;
+		bd = b2;
+	} else if (v_w.z > v_w.x && v_w.z > v_w.y) {
+		fd = v_f3;
+		bd = b3;
+	}
+	float s = 0.0;
+	for (int i = 0; i < parallax_steps; i++) {
+		float bz = textureGrad(normal_atlas, tile_uv(fd, frame_proj(bd, p, d, s)), gx, gy).b;
+		if (bz < 0.004) {
+			break;  // uncovered texel that dilation didn't reach (B = 0, back of the sphere): keep s
+		}
+		s = clamp(frame_s(bd, p, d, bz), -1.5, 1.5);
+	}
+	vec2 t1 = tile_uv(v_f12.xy, frame_proj(b1, p, d, s));
+	vec2 t2 = tile_uv(v_f12.zw, frame_proj(b2, p, d, s));
+	vec2 t3 = tile_uv(v_f3, frame_proj(b3, p, d, s));
+	vec4 a = textureGrad(albedo_atlas, t1, gx, gy) * v_w.x + textureGrad(albedo_atlas, t2, gx, gy) * v_w.y
+			+ textureGrad(albedo_atlas, t3, gx, gy) * v_w.z;
+	if (a.a < alpha_scissor) {
+		discard;  // early: most of the quad is empty, skip the normal taps and decoding there
+	}
+	vec4 n1 = textureGrad(normal_atlas, t1, gx, gy);
+	vec4 n2 = textureGrad(normal_atlas, t2, gx, gy);
+	vec4 n3 = textureGrad(normal_atlas, t3, gx, gy);
+	s = frame_s(b1, p, d, n1.b) * v_w.x + frame_s(b2, p, d, n2.b) * v_w.y + frame_s(b3, p, d, n3.b) * v_w.z;
+	float transl = n1.a * v_w.x + n2.a * v_w.y + n3.a * v_w.z;
 	// the texel's real point, then its view-space position
-	vec3 pos_view = v_plane_view + v_dir_view * (da.x * 2.0 - 1.0);
+	vec3 pos_view = v_plane_view + v_dir_view * s;
 	ALBEDO = a.rgb * albedo_tint.rgb;
 	ALPHA = a.a;
 	ALPHA_SCISSOR_THRESHOLD = alpha_scissor;
@@ -250,8 +290,8 @@ void fragment() {
 	DEPTH = debug_mode == 2 ? FRAGCOORD.z : clip.z / clip.w;
 #else
 	LIGHT_VERTEX = debug_mode == 1 ? VERTEX : pos_view;
-	vec3 n = frame_normal(v_f12.xy, n1) * v_w.x + frame_normal(v_f12.zw, n2) * v_w.y + frame_normal(v_f3, n3) * v_w.z;
-	v_pos_obj = v_plane_obj + v_dir_obj * (da.x * 2.0 - 1.0);
+	vec3 n = frame_normal(b1, n1) * v_w.x + frame_normal(b2, n2) * v_w.y + frame_normal(b3, n3) * v_w.z;
+	v_pos_obj = v_plane_obj + v_dir_obj * s;
 	float open = use_volume ? texture(volume, (v_pos_obj - pivot) / (2.0 * radius) + 0.5).g : 1.0;
 	AO = mix(1.0, open, occlusion_strength);
 	float far_sun_k = 1.0;
@@ -261,7 +301,7 @@ void fragment() {
 	far_sun_k = FAR_SUN(far_world, far_dist);
 	AO *= FAR_AO(far_world, far_dist);
 #endif
-	v_tl = vec2(da.y, far_sun_k);
+	v_tl = vec2(transl, far_sun_k);
 	NORMAL = normalize(mat3(v_mv0, v_mv1, v_mv2) * n);
 	ROUGHNESS = roughness_value;
 	SPECULAR = specular_value;
