@@ -145,6 +145,8 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		mat.set_shader_parameter("fade_width", opts.fade_width)
 		mat.set_shader_parameter("occlusion_strength", opts.occlusion_strength if opts.occlusion else 0.0)
 		mat.set_shader_parameter("occlusion_light_affect", opts.occlusion_light_affect if opts.occlusion else 0.0)
+		# the caster surface puts the impostor in the shadow map: its self-shadow is already in ATTENUATION
+		mat.set_shader_parameter("shadow_map_self", mesh.get_surface_count() > 1)
 		# A Color would be converted sRGB -> linear on upload; the option is a linear multiplier.
 		var tint: Color = opts.albedo_tint
 		mat.set_shader_parameter("albedo_tint", Vector4(tint.r, tint.g, tint.b, tint.a))

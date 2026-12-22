@@ -40,7 +40,8 @@ var occlusion_extinction := 1.0
 ## 0..1: how much of the openness reaches ambient light (AO).
 var occlusion_strength := 0.2
 ## 0..1: how much the marched transmittance toward each light darkens it: the crown shadowing itself. With
-## cast_shadows the impostor also receives its own shadow-map shadow; use a lower value then.
+## cast_shadows the impostor also receives its own shadow-map shadow: the darker of the two applies (not both), so
+## the march still shadows the crown past the shadow distance.
 var occlusion_light_affect := 0.8
 ## Depth taps per frame (runtime) that move each of the three blended views to where the view ray meets
 ## its baked surface. 0 = plain plane projection (the views ghost into a blur between frames).

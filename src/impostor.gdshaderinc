@@ -52,6 +52,10 @@ uniform float occlusion_strength : hint_range(0.0, 1.0) = 0.2;
 // Mean ambient occlusion of the source materials (captured, Capture._mean_ao): the atlas albedo has none.
 uniform float texture_ao : hint_range(0.0, 1.0) = 1.0;
 uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 0.8;
+// The impostor casts into the shadow map (caster surface, set by Baker.apply_material): ATTENUATION already holds
+// its self-shadow, so the volume march only fills in where the shadow map is lighter (min, not product), e.g. past
+// the shadow distance. Multiplying both shadows the crown twice.
+uniform bool shadow_map_self = false;
 // BACKLIGHT of the source material (Options.backlight_color * backlight): light let through from behind.
 uniform vec3 backlight_color = vec3(0.5);
 // The source's back light is albedo * backlight_color (a backlight_from_albedo uniform, matched): multiply the atlas
@@ -333,7 +337,8 @@ void light() {
 #ifdef FAR_SUN
 	far_k = LIGHT_IS_DIRECTIONAL ? v_tl.y : 1.0;
 #endif
-	vec3 k = ATTENUATION * far_k * self_k * LIGHT_COLOR;
+	float att = shadow_map_self && LIGHT_IS_DIRECTIONAL ? min(ATTENUATION, self_k) : ATTENUATION * self_k;
+	vec3 k = att * far_k * LIGHT_COLOR;
 	vec3 back = backlight_color * v_tl.x * (backlight_from_albedo ? ALBEDO : vec3(1.0));
 	DIFFUSE_LIGHT += (diffuse_2s + gl_backlight(back, diffuse_nl)) * k;
 	if (direct_specular) {
