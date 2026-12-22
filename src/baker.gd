@@ -12,6 +12,7 @@ const Options = preload("options.gd")
 const Result = preload("result.gd")
 const Capture = preload("capture.gd")
 const Dilate = preload("dilate.gd")
+const Occlusion = preload("occlusion.gd")
 const SHADER = preload("impostor.gdshader")
 const SHADOW_SHADER = preload("impostor_shadow.gdshader")
 
@@ -44,6 +45,13 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	if cap.has("error"):
 		r.stats["error"] = cap.error
 		return r
+	# Self-shadow density scale from the capture's own visibility (before dilation fills the empty texels).
+	var fit := {}
+	var vol: Dictionary = cap.volume
+	if opts.transmit_fit and not vol.is_empty() and vol.has("faces"):
+		fit = Occlusion.fit_density_scale(vol.faces, vol, cap.normal, opts.frames, frame_px, opts.hemi, cap.pivot, cap.radius,
+				opts.self_shadow_steps, opts.occlusion_offset)
+		t["fit"] = fit.get("ms", 0)
 	t0 = Time.get_ticks_msec()
 	r.albedo = await Dilate.dilate(cap.albedo, opts.dilate_px)
 	# Empty texels: normal facing the frame camera at pivot depth (B 0.5) instead of the back of the sphere
@@ -81,14 +89,20 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 	mat.set_shader_parameter("texture_ao", float(surface.get("ao", 1.0)))
 	mat.set_shader_parameter("pivot", r.pivot)
 	mat.set_shader_parameter("radius", r.radius)
-	var vol: Dictionary = cap.volume
 	mat.set_shader_parameter("use_volume", not vol.is_empty())
 	if not vol.is_empty():
+		# fitted: the volume's density scaled to the tree's real visibility (occlusion_extinction then only sets AO
+		# and cancels out here); not fitted: the extinction-based density as built
+		var scale: float = float(fit.s) * opts.transmit_scale if not fit.is_empty() else 1.0
 		mat.set_shader_parameter("volume", vol.tex)
-		mat.set_shader_parameter("density_max", vol.sigma_max)
+		mat.set_shader_parameter("density_max", vol.sigma_max * scale)
 		r.volume = vol.tex
 		r.stats["opaque_fraction"] = vol.get("opaque_fraction", 1.0)
-		r.stats["density_max"] = vol.sigma_max
+		r.stats["density_max"] = vol.sigma_max * scale
+		if not fit.is_empty():
+			r.stats["transmit_s"] = fit.s
+			r.stats["transmit_rms"] = fit.rms
+			r.stats["transmit_lit"] = fit.lit
 	t["compress"] = Time.get_ticks_msec() - t0
 	# Surface 0 draws in camera passes; surface 1 (cast_shadows) only in shadow passes, writing the
 	# baked depth. Each shader collapses its quad in the other kind of pass.
@@ -142,7 +156,9 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		mat.set_shader_parameter("backlight_from_albedo", back_albedo)
 		mat.set_shader_parameter("diffuse_burley", burley)
 		mat.set_shader_parameter("back_face_mix", opts.back_face_mix)
+		mat.set_shader_parameter("normal_lod_bias", opts.normal_lod_bias)
 		mat.set_shader_parameter("self_shadow_steps", opts.self_shadow_steps)
+		mat.set_shader_parameter("self_shadow_offset", opts.occlusion_offset)
 		mat.set_shader_parameter("parallax_steps", opts.parallax_steps)
 		mat.set_shader_parameter("direct_specular", opts.direct_specular)
 		mat.set_shader_parameter("begin_distance", opts.begin_distance)

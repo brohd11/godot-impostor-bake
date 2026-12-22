@@ -173,8 +173,9 @@ func _run() -> void:
 		root.add_child(src)
 		root.add_child(imp)
 		var stem: String = path.get_file().get_basename()
-		print("%s occlusion: opaque_fraction %.3f density_max %.2f capture %s ms" % [stem, float(r.stats.get("opaque_fraction", 1.0)),
-			float(r.stats.get("density_max", 0.0)), str(r.stats.get("time_ms", {}))])
+		print("%s occlusion: opaque_fraction %.3f density_max %.2f fit s %.2f rms %.3f lit %.2f capture %s ms" % [stem,
+			float(r.stats.get("opaque_fraction", 1.0)), float(r.stats.get("density_max", 0.0)), float(r.stats.get("transmit_s", 0.0)),
+			float(r.stats.get("transmit_rms", 0.0)), float(r.stats.get("transmit_lit", 0.0)), str(r.stats.get("time_ms", {}))])
 		if extra.get("harness_stats", false):
 			var err := ResourceSaver.save(r.mesh, out_dir.path_join(stem + ".res"))
 			if err != OK:

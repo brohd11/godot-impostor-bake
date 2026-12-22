@@ -46,12 +46,13 @@ uniform float fade_width = 0.0;
 instance uniform float instance_range = 0.0;
 uniform sampler3D volume : filter_linear, repeat_disable;
 uniform bool use_volume = false;
-uniform float density_max = 1.0;      // R * density_max = extinction per bake radius
+uniform float density_max = 1.0;      // R * density_max = extinction per bake radius (sigma_max * fitted scale)
 uniform int self_shadow_steps = 6;
+uniform float self_shadow_offset = 1.5;  // march start toward the light, voxels (Options.occlusion_offset)
 uniform float occlusion_strength : hint_range(0.0, 1.0) = 0.2;
 // Mean ambient occlusion of the source materials (captured, Capture._mean_ao): the atlas albedo has none.
 uniform float texture_ao : hint_range(0.0, 1.0) = 1.0;
-uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 0.8;
+uniform float occlusion_light_affect : hint_range(0.0, 1.0) = 1.0;
 // The impostor casts into the shadow map (caster surface, set by Baker.apply_material): ATTENUATION already holds
 // its self-shadow, so the volume march only fills in where the shadow map is lighter (min, not product), e.g. past
 // the shadow distance. Multiplying both shadows the crown twice.
@@ -67,6 +68,10 @@ uniform bool diffuse_burley = false;
 // the impostor averages the normals (toward the camera) first and loses the light reaching the far faces.
 uniform float back_face_mix : hint_range(0.0, 1.0) = 0.0;
 uniform bool direct_specular = true;
+// Mip levels the normal-atlas taps are read sharper (Options.normal_lod_bias, negative = sharper). Mips average the
+// texels' normals into one shorter, renormalised normal: the spread of the leaves' normals is lost and the crown lights
+// too much from the front.
+uniform float normal_lod_bias = -1.0;
 // Multiplies the atlas colour, linear (Options.albedo_tint): brightness / hue correction without a recapture.
 uniform vec4 albedo_tint = vec4(1.0);
 // TEMP diagnostics: 1 receiver without LIGHT_VERTEX, 2 caster flat depth, 3 caster ignores the
@@ -282,9 +287,10 @@ void fragment() {
 	if (a.a < alpha_scissor) {
 		discard;  // early: most of the quad is empty, skip the normal taps and decoding there
 	}
-	vec4 n1 = textureGrad(normal_atlas, t1, gx, gy);
-	vec4 n2 = textureGrad(normal_atlas, t2, gx, gy);
-	vec4 n3 = textureGrad(normal_atlas, t3, gx, gy);
+	float nk = exp2(normal_lod_bias);
+	vec4 n1 = textureGrad(normal_atlas, t1, gx * nk, gy * nk);
+	vec4 n2 = textureGrad(normal_atlas, t2, gx * nk, gy * nk);
+	vec4 n3 = textureGrad(normal_atlas, t3, gx * nk, gy * nk);
 	s = frame_s(b1, p, d, n1.b) * v_w.x + frame_s(b2, p, d, n2.b) * v_w.y + frame_s(b3, p, d, n3.b) * v_w.z;
 	float transl = n1.a * v_w.x + n2.a * v_w.y + n3.a * v_w.z;
 	// the texel's real point, then its view-space position
@@ -330,7 +336,7 @@ void light() {
 	float self_k = 1.0;
 	if (use_volume && self_shadow_steps > 0 && LIGHT_IS_DIRECTIONAL) {
 		vec3 l_obj = normalize(transpose(mat3(v_mv0, v_mv1, v_mv2)) * LIGHT);
-		float t = gl_volume_transmittance(volume, v_pos_obj - pivot, l_obj, radius, density_max, self_shadow_steps);
+		float t = gl_volume_transmittance(volume, v_pos_obj - pivot, l_obj, radius, density_max, self_shadow_steps, self_shadow_offset);
 		self_k = mix(1.0, t, occlusion_light_affect);
 	}
 	float far_k = 1.0;

@@ -43,12 +43,24 @@ var occlusion_dirs := 32
 ## geometric mean 0.98x (1.35: 1.07x, 2.5: 0.87x). Not a per-species knob. Back-lit views stay about 0.65x at any
 ## value: the exponential march over-darkens deep paths (open as of 2026-12-22).
 var occlusion_extinction := 1.75
+## Fit the self-shadow density per object to its real visibility (Occlusion.fit_density_scale on the capture's
+## frames, about 1 s): density_max = sigma_max * fitted scale * transmit_scale. occlusion_extinction then only sets
+## the AO openness. Measured on english oaks a/d and a pine (camera-visible points, 35 deg sun): the fitted volume's
+## light within 0.03 of the true visibility back-lit and 0.01-0.06 under it front-lit; the fixed extinction was up to
+## 0.2 darker front-lit. Off: the extinction-based density.
+var transmit_fit := true
+## Global multiplier on the fitted density scale (1 = as fitted).
+var transmit_scale := 1.0
+## Voxels the self-shadow march starts toward the light (runtime, and the fit marches the same): the volume is
+## blurred over about that much, so a leaf on the lit surface would shadow itself. 1.5: fitted visibility on the
+## camera-visible points of english oaks a/d and a pine closest front-lit (0 left them 0.06-0.12 too dark).
+var occlusion_offset := 1.5
 ## 0..1: how much of the openness reaches ambient light (AO).
 var occlusion_strength := 0.2
 ## 0..1: how much the marched transmittance toward each light darkens it: the crown shadowing itself. With
 ## cast_shadows the impostor also receives its own shadow-map shadow: the darker of the two applies (not both), so
 ## the march still shadows the crown past the shadow distance.
-var occlusion_light_affect := 0.8
+var occlusion_light_affect := 1.0
 ## Depth taps per frame (runtime) that move each of the three blended views to where the view ray meets
 ## its baked surface. 0 = plain plane projection (the views ghost into a blur between frames).
 var parallax_steps := 1
@@ -69,6 +81,12 @@ var backlight := 1.0
 ## Godot 4.8); this is the fallback. Burley on a crown is far off the Lambert meshes: about 1.8x front-lit and 0.7x
 ## back-lit (test_impostor_lit, shadows off).
 var diffuse_burley := false
+## Mip levels the runtime reads the normal atlas sharper than its footprint (negative = sharper). Mips average the
+## texels' normals, which loses the spread of the leaves' normals: the crown lights too much from the front and too
+## little from behind. -1 (test_impostor_lit, english oaks, 60 m, shadows off): front-lit excess over the mesh
+## 1.14-1.22x -> 1.06-1.13x, back/front ratio 0.50-0.60 -> 0.55-0.65 (mesh 0.61-0.68); -2 adds nothing. Shimmer
+## under rotation +0.1-0.2 points (1.5% -> 1.7% frame-to-frame at 60 m); no measurable GPU cost.
+var normal_lod_bias := -1.0
 ## GGX sun specular in light() (roughness / specular below).
 var direct_specular := true
 ## Added to the (matched) roughness, and multiplying the specular, for the sun specular: an impostor
@@ -125,7 +143,7 @@ func frame_px_for(radius: float) -> int:
 
 ## Keys that only change the runtime material (re-applied by Baker.apply_material, no recapture).
 const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "roughness", "specular", "begin_distance", "fade_width", "occlusion_strength",
-	"occlusion_light_affect", "self_shadow_steps", "parallax_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "back_face_mix", "direct_specular", "match_material",
+	"occlusion_light_affect", "self_shadow_steps", "parallax_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "back_face_mix", "direct_specular", "match_material", "normal_lod_bias",
 	"albedo_tint", "shader", "shadow_shader", "shader_params"]
 
 
@@ -147,9 +165,10 @@ func to_dict() -> Dictionary:
 		"dilate_px": dilate_px, "texture_compression": texture_compression, "roughness": roughness,
 		"specular": specular, "begin_distance": begin_distance, "fade_width": fade_width, "preserve_coverage": preserve_coverage,
 		"occlusion": occlusion, "occlusion_res": occlusion_res, "occlusion_dirs": occlusion_dirs,
-		"occlusion_extinction": occlusion_extinction, "occlusion_strength": occlusion_strength,
+		"occlusion_extinction": occlusion_extinction, "transmit_fit": transmit_fit, "transmit_scale": transmit_scale,
+		"occlusion_offset": occlusion_offset, "occlusion_strength": occlusion_strength,
 		"occlusion_light_affect": occlusion_light_affect, "self_shadow_steps": self_shadow_steps, "parallax_steps": parallax_steps, "backlight": backlight, "backlight_color": backlight_color,
-		"diffuse_burley": diffuse_burley, "back_face_mix": back_face_mix, "direct_specular": direct_specular, "specular_spread": specular_spread,
+		"diffuse_burley": diffuse_burley, "normal_lod_bias": normal_lod_bias, "back_face_mix": back_face_mix, "direct_specular": direct_specular, "specular_spread": specular_spread,
 		"specular_gain": specular_gain, "match_material": match_material,
 		"cast_shadows": cast_shadows,
 		"albedo_tint": albedo_tint, "capture_supersample": capture_supersample, "capture_mip_bias": capture_mip_bias,

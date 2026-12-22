@@ -8,6 +8,7 @@ extends RefCounted
 ## SDFGI and, through AO_LIGHT_AFFECT, a stand-in for the crown shadowing itself.
 ## Uses GeomNative.occlusion_field when the extension is loaded, else a coarse GDScript version.
 
+const Octa = preload("octa.gd")
 const FALLBACK_RES := 16
 
 
@@ -86,7 +87,7 @@ static func density_volume(parts: Array, pivot: Vector3, radius: float, res: int
 		slices.append(Image.create_from_data(res, res, false, Image.FORMAT_RG8, bytes))
 	var tex := ImageTexture3D.new()
 	tex.create(Image.FORMAT_RG8, res, res, res, false, slices)
-	return {"tex": tex, "images": slices, "sigma_max": smax, "opaque_fraction": of.fraction, "origin": origin, "extent": radius * 2.0, "res": res, "native": f.native}
+	return {"tex": tex, "images": slices, "sigma_max": smax, "opaque_fraction": of.fraction, "origin": origin, "extent": radius * 2.0, "res": res, "native": f.native, "faces": of}
 
 
 ## Triangles of all parts in prefab space, each with the opaque share of its area (1 for opaque materials):
@@ -148,6 +149,140 @@ static func opaque_faces(parts: Array) -> Dictionary:
 				area_sum += ar
 				opaque_sum += ar * w
 	return {"pos": pos, "weight": wts, "fraction": opaque_sum / area_sum if area_sum > 0.0 else 1.0}
+
+
+## Density scale s of a volume fitted to the object's real visibility, so its self-shadow matches the geometry:
+## the runtime transmittance exp(-s * tau) (gl_volume_transmittance: `steps` midpoint taps of R toward the light,
+## from `offset` voxels along it, x sigma_max) against the capture. Capture.capture's normal atlas (orthographic,
+## alpha-tested frames; B = first-hit depth toward each frame camera, premultiplied by coverage) is a shadow map for
+## a light along every frame direction: a point is lit when it is that first hit (depth tolerance, 3x3 majority).
+## FIT_POINTS area-proportional points on the opaque surface (faces: density_volume's "faces") x up to FIT_DIRS
+## upper-hemisphere frames; least squares over s in 0.2..5. The geometry decays about exponentially (a gamma-law
+## tail fitted on english oaks and a pine came out Beer, k -> infinity); what differs per tree is the scale: leaf
+## area to shadow, by how the leaves clump. Returns {s, rms, lit, n, ms}; empty when there is nothing to fit.
+const FIT_POINTS := 2000
+const FIT_DIRS := 40
+
+
+static func fit_density_scale(faces: Dictionary, vol: Dictionary, normal_img: Image, frames: int, frame_px: int, hemi: bool,
+		pivot: Vector3, radius: float, steps: int, offset: float) -> Dictionary:
+	var t0 := Time.get_ticks_msec()
+	var pos: PackedVector3Array = faces.get("pos", PackedVector3Array())
+	var wts: PackedFloat32Array = faces.get("weight", PackedFloat32Array())
+	if wts.is_empty() or normal_img == null or vol.is_empty() or steps <= 0:
+		return {}
+	var cum := PackedFloat32Array()
+	cum.resize(wts.size())
+	var acc := 0.0
+	for t in wts.size():
+		acc += 0.5 * (pos[t * 3 + 1] - pos[t * 3]).cross(pos[t * 3 + 2] - pos[t * 3]).length() * wts[t]
+		cum[t] = acc
+	if acc <= 0.0:
+		return {}
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 7
+	var pts := PackedVector3Array()
+	for i in FIT_POINTS:
+		var t := mini(cum.bsearch(rng.randf() * acc), wts.size() - 1)
+		var u := rng.randf()
+		var v := rng.randf()
+		if u + v > 1.0:
+			u = 1.0 - u
+			v = 1.0 - v
+		var a := pos[t * 3]
+		pts.append((a + (pos[t * 3 + 1] - a) * u + (pos[t * 3 + 2] - a) * v - pivot) / radius)
+	var dirs := []
+	for fy in frames:
+		for fx in frames:
+			var d := Octa.frame_dir(fx, fy, frames, hemi)
+			if d.y > 0.05:
+				dirs.append([fx, fy, d])
+	if dirs.is_empty():
+		return {}
+	var img := normal_img
+	if img.get_format() != Image.FORMAT_RGBA8:
+		img = img.duplicate()
+		img.convert(Image.FORMAT_RGBA8)
+	var data := img.get_data()
+	var aw := img.get_width()
+	var vres: int = vol.res
+	var vbytes := PackedByteArray()
+	for s in vol.images:
+		vbytes.append_array((s as Image).get_data())
+	var sigma: float = vol.sigma_max
+	var start := offset * 2.0 * radius / vres
+	# depth tolerance (radius units): 2 texels or 3 quanta of the 8-bit depth (range 2), the larger
+	var tol := maxf(2.0 * 2.0 / frame_px, 3.0 * 2.0 / 255.0)
+	var taus := PackedFloat32Array()
+	var lit := PackedByteArray()
+	var stride := maxf(1.0, float(dirs.size()) / FIT_DIRS)
+	var fi := 0.0
+	while int(fi) < dirs.size():
+		var e: Array = dirs[int(fi)]
+		fi += stride
+		var d: Vector3 = e[2]
+		var b := Octa.view_basis(d)
+		var ox: int = e[0] * frame_px
+		var oy: int = e[1] * frame_px
+		for q in pts:
+			var cx := int((q.dot(b.x) * 0.5 + 0.5) * frame_px)
+			var cy := int((-q.dot(b.y) * 0.5 + 0.5) * frame_px)
+			var depth := q.dot(d)
+			var votes := 0
+			var total := 0
+			for dy in range(-1, 2):
+				for dx in range(-1, 2):
+					var x := cx + dx
+					var y := cy + dy
+					if x < 0 or y < 0 or x >= frame_px or y >= frame_px:
+						continue
+					total += 1
+					var o := ((oy + y) * aw + ox + x) * 4
+					var a := data[o + 3]
+					if a < 128 or depth >= (float(data[o + 2]) / a) * 2.0 - 1.0 - tol:
+						votes += 1  # nothing drawn in front there
+			lit.append(1 if votes * 2 > total else 0)
+			taus.append(_march_tau(vbytes, vres, q * radius + d * start, d, radius, steps) * sigma)
+	var n := taus.size()
+	var best_s := 1.0
+	var best_err := INF
+	for si in 48:
+		var s := 0.2 * pow(25.0, si / 47.0)
+		var err := 0.0
+		for j in n:
+			var dd := exp(-taus[j] * s) - lit[j]
+			err += dd * dd
+		if err < best_err:
+			best_err = err
+			best_s = s
+	return {"s": best_s, "rms": sqrt(best_err / n), "lit": float(lit.count(1)) / n, "n": n, "ms": Time.get_ticks_msec() - t0}
+
+
+## gl_volume_transmittance's optical depth before * density_max: `steps` midpoint taps of the R channel (0..1,
+## trilinear, clamped) from q (metres, pivot-relative) along l to the sphere's edge, times ds / radius.
+static func _march_tau(vbytes: PackedByteArray, res: int, q: Vector3, l: Vector3, radius: float, steps: int) -> float:
+	var b := q.dot(l)
+	var t_exit := maxf(-b + sqrt(maxf(b * b - q.dot(q) + radius * radius, 0.0)), 0.0)
+	var ds := t_exit / steps
+	var tau := 0.0
+	for i in steps:
+		var u := ((q + l * (ds * (i + 0.5))) / (2.0 * radius) + Vector3(0.5, 0.5, 0.5)) * res - Vector3(0.5, 0.5, 0.5)
+		var x0 := clampi(int(floor(u.x)), 0, res - 1)
+		var y0 := clampi(int(floor(u.y)), 0, res - 1)
+		var z0 := clampi(int(floor(u.z)), 0, res - 1)
+		var x1 := mini(x0 + 1, res - 1)
+		var y1 := mini(y0 + 1, res - 1)
+		var z1 := mini(z0 + 1, res - 1)
+		var fx := clampf(u.x - floor(u.x), 0.0, 1.0)
+		var fy := clampf(u.y - floor(u.y), 0.0, 1.0)
+		var fz := clampf(u.z - floor(u.z), 0.0, 1.0)
+		var rr := res * res
+		var c00 := lerpf(vbytes[(x0 + y0 * res + z0 * rr) * 2], vbytes[(x1 + y0 * res + z0 * rr) * 2], fx)
+		var c10 := lerpf(vbytes[(x0 + y1 * res + z0 * rr) * 2], vbytes[(x1 + y1 * res + z0 * rr) * 2], fx)
+		var c01 := lerpf(vbytes[(x0 + y0 * res + z1 * rr) * 2], vbytes[(x1 + y0 * res + z1 * rr) * 2], fx)
+		var c11 := lerpf(vbytes[(x0 + y1 * res + z1 * rr) * 2], vbytes[(x1 + y1 * res + z1 * rr) * 2], fx)
+		tau += lerpf(lerpf(c00, c10, fy), lerpf(c01, c11, fy), fz) / 255.0
+	return tau * ds / radius
 
 
 ## Barycentric sample points (inside the triangle) for a triangle's opaque share.

@@ -53,9 +53,12 @@ float gl_specular(vec3 n, vec3 l, vec3 v, float roughness, float specular) {
 
 // Light transmittance through a density volume (R = density / density_max, over the sphere pivot ± radius),
 // marched from point q (object space, relative to the pivot) along l_obj (object space, unit) to the sphere's edge.
-float gl_volume_transmittance(sampler3D vol, vec3 q, vec3 l_obj, float radius, float density_max, int steps) {
+// The march starts start_vox voxels toward the light: the volume is blurred over about that, so a leaf on the crown's
+// lit surface would otherwise shadow itself (Options.occlusion_offset; 0 = from q).
+float gl_volume_transmittance(sampler3D vol, vec3 q, vec3 l_obj, float radius, float density_max, int steps, float start_vox) {
+	q += l_obj * (start_vox * 2.0 * radius / float(textureSize(vol, 0).x));
 	float b = dot(q, l_obj);
-	float t_exit = -b + sqrt(max(b * b - dot(q, q) + radius * radius, 0.0));
+	float t_exit = max(-b + sqrt(max(b * b - dot(q, q) + radius * radius, 0.0)), 0.0);
 	float ds = t_exit / float(steps);
 	float tau = 0.0;
 	for (int i = 0; i < steps; i++) {
