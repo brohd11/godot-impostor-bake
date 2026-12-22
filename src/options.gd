@@ -36,7 +36,11 @@ var occlusion := true
 ## Volume resolution over the bake sphere, sky directions, and how strongly leaf area blocks.
 var occlusion_res := 32
 var occlusion_dirs := 32
-var occlusion_extinction := 1.0
+## Leaf area counts only where the card's alpha passes its cutout (Occlusion.opaque_faces), so 1.0 is the plain
+## random-leaf extinction. 1.75: fitted once across english oak a-d, post oak, pine, vol3 oak and small tree
+## (test_impostor_lit sweep at 60 m against the meshes under shadow maps, which clump leaves into a denser shade
+## than the leaf area alone): lit sides within about +-20% for all of them. Not a per-species knob.
+var occlusion_extinction := 1.75
 ## 0..1: how much of the openness reaches ambient light (AO).
 var occlusion_strength := 0.2
 ## 0..1: how much the marched transmittance toward each light darkens it: the crown shadowing itself. With

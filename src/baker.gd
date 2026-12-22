@@ -87,6 +87,8 @@ static func bake(parts: Array, opts: RefCounted = null) -> RefCounted:
 		mat.set_shader_parameter("volume", vol.tex)
 		mat.set_shader_parameter("density_max", vol.sigma_max)
 		r.volume = vol.tex
+		r.stats["opaque_fraction"] = vol.get("opaque_fraction", 1.0)
+		r.stats["density_max"] = vol.sigma_max
 	t["compress"] = Time.get_ticks_msec() - t0
 	# Surface 0 draws in camera passes; surface 1 (cast_shadows) only in shadow passes, writing the
 	# baked depth. Each shader collapses its quad in the other kind of pass.

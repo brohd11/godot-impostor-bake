@@ -25,6 +25,9 @@ extends SceneTree
 ##   "harness_profile": true    with compositing: un-premultiplied luminance in 8 rings from the crown centre (out
 ##                              to the bake radius on screen), impostor / mesh per ring
 ##   "harness_force_lod0": true the mesh side always draws LOD0 (no auto-LOD); default: its own switching
+##   "harness_ssao": true       SSAO on (as the worlds' environments): the impostor's depth is its flat quad
+##   "harness_crown_sun": true  publish crown_sun_dir from the test sun (mesh crown self-shadow, crown_shadow.gdshaderinc);
+##                              off: the project default (straight up) whatever the sun
 ## godot --path . --resolution 1280x720 --script res://addons/_lib/impostor_bake/_export_ignore/test/test_impostor_lit.gd -- [out_dir] [options json] [prefab.tscn ...]
 ## Lit A/B: the prefab (its own LOD switching) vs its impostor, same camera, sun and sky as
 ## test_world/stream_test.tscn (procedural sky, sky ambient, filmic). The mesh gets sun shadows
@@ -88,6 +91,8 @@ func _run() -> void:
 		cenv.tonemap_mode = Environment.TONE_MAPPER_LINEAR
 		root.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
 		root.use_debanding = false
+	if extra.get("harness_ssao", false):
+		(root.get_node("WorldEnvironment") as WorldEnvironment).environment.ssao_enabled = true
 	if extra.get("harness_flat_ambient", false):
 		var env: Environment = (root.get_node("WorldEnvironment") as WorldEnvironment).environment
 		env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
@@ -168,6 +173,8 @@ func _run() -> void:
 		root.add_child(src)
 		root.add_child(imp)
 		var stem: String = path.get_file().get_basename()
+		print("%s occlusion: opaque_fraction %.3f density_max %.2f capture %s ms" % [stem, float(r.stats.get("opaque_fraction", 1.0)),
+			float(r.stats.get("density_max", 0.0)), str(r.stats.get("time_ms", {}))])
 		if extra.get("harness_stats", false):
 			var err := ResourceSaver.save(r.mesh, out_dir.path_join(stem + ".res"))
 			if err != OK:
@@ -197,6 +204,8 @@ func _run() -> void:
 		for sun_name in _suns:
 			_sun.rotation_degrees = _suns[sun_name]
 			_sun.visible = sun_name != "amb"
+			if extra.get("harness_crown_sun", false) and sun_name != "amb":
+				RenderingServer.global_shader_parameter_set(&"crown_sun_dir", _sun.global_basis.z.normalized())
 			for view in views:
 				var d := float(view[0])
 				var center: Vector3 = r.pivot
