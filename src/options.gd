@@ -37,11 +37,9 @@ var occlusion := true
 var occlusion_res := 32
 var occlusion_dirs := 32
 ## Leaf area counts only where the card's alpha passes its cutout (Occlusion.opaque_faces), so 1.0 is the plain
-## random-leaf extinction. 1.75: fitted once across english oak a-d, post oak, pine, vol3 oak and small tree
-## (test_impostor_lit sweep at 60 m, Lambert-matched diffuse, impostor not casting as in ChunkSys worlds, against
-## the meshes under shadow maps, which clump leaves into a denser shade than the leaf area alone): lit sides
-## geometric mean 0.98x (1.35: 1.07x, 2.5: 0.87x). Not a per-species knob. Back-lit views stay about 0.65x at any
-## value: the exponential march over-darkens deep paths (open as of 2026-12-22).
+## random-leaf extinction. With transmit_fit (default) the self-shadow density is fitted to the object's visibility and
+## this cancels out of it: it sets only the AO openness (occlusion_strength), and the self-shadow when the fit is off.
+## 1.75: the value the AO was tuned with (and the best single self-shadow value across 8 trees before the fit).
 var occlusion_extinction := 1.75
 ## Fit the self-shadow density per object to its real visibility (Occlusion.fit_density_scale on the capture's
 ## frames, about 1 s): density_max = sigma_max * fitted scale * transmit_scale. occlusion_extinction then only sets
