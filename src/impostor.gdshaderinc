@@ -61,7 +61,7 @@ uniform vec3 backlight_color = vec3(0.5);
 // The source's back light is albedo * backlight_color (a backlight_from_albedo uniform, matched): multiply the atlas
 // albedo in too, so it glows in the leaves' own colour.
 uniform bool backlight_from_albedo = false;
-uniform bool diffuse_burley = true;
+uniform bool diffuse_burley = false;
 // Two-sided card foliage (Options.back_face_mix): share of each texel's diffuse lit as if its normal were reversed.
 // Dense crossed cards put front and back faces into every atlas texel; the mesh lights each and averages the light,
 // the impostor averages the normals (toward the camera) first and loses the light reaching the far faces.

@@ -38,8 +38,10 @@ var occlusion_res := 32
 var occlusion_dirs := 32
 ## Leaf area counts only where the card's alpha passes its cutout (Occlusion.opaque_faces), so 1.0 is the plain
 ## random-leaf extinction. 1.75: fitted once across english oak a-d, post oak, pine, vol3 oak and small tree
-## (test_impostor_lit sweep at 60 m against the meshes under shadow maps, which clump leaves into a denser shade
-## than the leaf area alone): lit sides within about +-20% for all of them. Not a per-species knob.
+## (test_impostor_lit sweep at 60 m, Lambert-matched diffuse, impostor not casting as in ChunkSys worlds, against
+## the meshes under shadow maps, which clump leaves into a denser shade than the leaf area alone): lit sides
+## geometric mean 0.98x (1.35: 1.07x, 2.5: 0.87x). Not a per-species knob. Back-lit views stay about 0.65x at any
+## value: the exponential march over-darkens deep paths (open as of 2026-12-22).
 var occlusion_extinction := 1.75
 ## 0..1: how much of the openness reaches ambient light (AO).
 var occlusion_strength := 0.2
@@ -62,8 +64,11 @@ var back_face_mix := 0.0
 var backlight_color := Color(0.5, 0.5, 0.5)
 ## Multiplies backlight_color (matched or not). 0 = off.
 var backlight := 1.0
-## Diffuse model of light(): Burley (Godot's default diffuse_burley) or Lambert.
-var diffuse_burley := true
+## Diffuse model of light(): Burley or Lambert. With match_material it is the source material's own (BaseMaterial3D
+## diffuse_mode, or render_mode diffuse_burley in a shader: a ShaderMaterial without one lights with Lambert in
+## Godot 4.8); this is the fallback. Burley on a crown is far off the Lambert meshes: about 1.8x front-lit and 0.7x
+## back-lit (test_impostor_lit, shadows off).
+var diffuse_burley := false
 ## GGX sun specular in light() (roughness / specular below).
 var direct_specular := true
 ## Added to the (matched) roughness, and multiplying the specular, for the sun specular: an impostor

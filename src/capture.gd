@@ -356,14 +356,19 @@ static func has_hook(m: Material) -> bool:
 ## Light response of one material: {backlight_color (sRGB), roughness, specular, backlight_from_albedo}, each only
 ## when known. BaseMaterial3D properties, or ShaderMaterial uniforms of those names. A backlight_strength uniform
 ## scales backlight_color (in linear); backlight_from_albedo (bool uniform) means the material's back light is
-## albedo * backlight_color, so the impostor multiplies its atlas albedo in too.
+## albedo * backlight_color, so the impostor multiplies its atlas albedo in too. diffuse_burley: the material's
+## diffuse model (diffuse_mode, or a render_mode diffuse_burley in the shader code: without one Godot lights a
+## ShaderMaterial with Lambert, measured on 4.8).
 static func material_props(m: Material) -> Dictionary:
 	var out := {}
+	if m is ShaderMaterial and (m as ShaderMaterial).shader != null:
+		out["diffuse_burley"] = shader_diffuse_burley((m as ShaderMaterial).shader.code)
 	if m is BaseMaterial3D:
 		var b := m as BaseMaterial3D
 		out["backlight_color"] = b.backlight if b.backlight_enabled else Color.BLACK
 		out["roughness"] = b.roughness
 		out["specular"] = b.metallic_specular
+		out["diffuse_burley"] = b.diffuse_mode == BaseMaterial3D.DIFFUSE_BURLEY
 	elif auto_hook_shader(m) != null:
 		# Auto-hooked: the back light is captured per texel relative to the albedo (impostor_backlight_ratio).
 		if (m as ShaderMaterial).shader.code.contains("BACKLIGHT"):
@@ -396,6 +401,17 @@ static func material_props(m: Material) -> Dictionary:
 			l.a = c.a
 			out["backlight_color"] = l.linear_to_srgb()
 	return out
+
+
+## True when a render_mode statement of the shader names diffuse_burley (code of the shader file only, not its
+## includes).
+static func shader_diffuse_burley(code: String) -> bool:
+	var re := RegEx.create_from_string("(?m)^\\s*render_mode\\s+([^;]*);")
+	for r in re.search_all(code):
+		for mode in r.get_string(1).split(","):
+			if mode.strip_edges() == "diffuse_burley":
+				return true
+	return false
 
 
 ## Pass `mode` (1 colour, 2 normal + depth, 3 translucency) over every instance.

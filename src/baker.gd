@@ -126,19 +126,21 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 		var spec: float = opts.specular
 		var back: Color = opts.backlight_color
 		var back_albedo := false
+		var burley: bool = opts.diffuse_burley
 		var matched: Dictionary = mesh.get_meta(&"impostor_material", {})
 		if opts.match_material:
 			rough = matched.get("roughness", rough)
 			spec = matched.get("specular", spec)
 			back = matched.get("backlight_color", back)
 			back_albedo = bool(matched.get("backlight_from_albedo", false))
+			burley = bool(matched.get("diffuse_burley", burley))
 		var back_lin: Color = back.srgb_to_linear() * float(opts.backlight)
 		mat.set_shader_parameter("alpha_scissor", opts.alpha_scissor)
 		mat.set_shader_parameter("roughness_value", clampf(rough + float(opts.specular_spread), 0.0, 1.0))
 		mat.set_shader_parameter("specular_value", clampf(spec * float(opts.specular_gain), 0.0, 1.0))
 		mat.set_shader_parameter("backlight_color", Vector3(back_lin.r, back_lin.g, back_lin.b))
 		mat.set_shader_parameter("backlight_from_albedo", back_albedo)
-		mat.set_shader_parameter("diffuse_burley", opts.diffuse_burley)
+		mat.set_shader_parameter("diffuse_burley", burley)
 		mat.set_shader_parameter("back_face_mix", opts.back_face_mix)
 		mat.set_shader_parameter("self_shadow_steps", opts.self_shadow_steps)
 		mat.set_shader_parameter("parallax_steps", opts.parallax_steps)
@@ -156,7 +158,7 @@ static func apply_material(mesh: Mesh, opts: RefCounted) -> void:
 			mat.set_shader_parameter(StringName(k), opts.shader_params[k])
 
 
-## Light response of the source: {backlight_color (sRGB), roughness, specular}, each only when the
+## Light response of the source: {backlight_color (sRGB), roughness, specular, diffuse_burley}, each only when the
 ## material has it. From the cutout (foliage) material with the most triangles, else the largest one:
 ## foliage sets the crown's look. BaseMaterial3D properties, or ShaderMaterial uniforms of those names.
 static func material_response(parts: Array) -> Dictionary:
