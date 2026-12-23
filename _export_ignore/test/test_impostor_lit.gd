@@ -1,6 +1,7 @@
 extends SceneTree
 ## Options JSON may add harness keys (ignored by the baker):
 ##   "harness_source": "LOD2"   bake from that LOD (default: the LOD drawn at 96 m, as ChunkSys bakes)
+##   "harness_switch": 50       switch distance whose LOD is baked (default 96)
 ##   "harness_shadows": true    the impostors cast shadows too (per-pixel depth in the shadow pass)
 ##   "harness_grove": 3         n x n trees ("harness_spacing" m apart, default 7) for neighbour shadows
 ##   "harness_multimesh": true  draw the impostors through one MultiMeshInstance3D (random yaw per tree)
@@ -18,6 +19,9 @@ extends SceneTree
 ##                              ratio, look = summed luminance ratio (what the tree adds to the frame).
 ##                              Unbiased by anti-aliased edges mixing in the sky.
 ##   "harness_no_shadows": true  sun shadows off (lighting-model A/B without self-shadowing)
+##   "harness_contact": true    screen-space contact shadows on (when the project enables them). Off by default: with the sun
+##                              behind the tree their ray runs behind the impostor's flat quad and hits it, which
+##                              removes about 80% of the back light and hides every other difference.
 ##   "harness_no_autolod": true  mesh_lod_threshold 0 (the mesh draws full detail, like the capture)
 ##   "harness_views": [[96, -30], [150, 0]]  [distance, elevation degrees] from pivot, positive above
 ##   "harness_stats": true      save the baked mesh and print bake timings and total texture memory
@@ -82,6 +86,7 @@ func _run() -> void:
 	_setup()
 	if extra.get("harness_no_autolod", false):
 		root.mesh_lod_threshold = 0.0
+	_sun.shadow_contact_shadows_allow = extra.get("harness_contact", false)
 	_sun.shadow_enabled = not extra.get("harness_no_shadows", false)
 	extra_dbg_path = out_dir.path_join("composite_black.png") if extra.get("harness_profile", false) else ""
 	var composite: bool = extra.get("harness_composite", extra.get("harness_sweep", false))
@@ -122,7 +127,7 @@ func _run() -> void:
 		var proto: Node3D = load(path).instantiate()
 		var parts := []
 		# Bake source as ChunkSys does: the LOD drawn at the switch distance (96 m), or a named LOD.
-		var lod_name := str(extra.get("harness_source", _switch_lod(proto, 96.0)))
+		var lod_name := str(extra.get("harness_source", _switch_lod(proto, float(extra.get("harness_switch", 96.0)))))
 		_collect(proto, Transform3D.IDENTITY, parts, true, lod_name)
 		if extra.get("harness_shadows", false):
 			extra["cast_shadows"] = true
@@ -176,6 +181,7 @@ func _run() -> void:
 		print("%s occlusion: opaque_fraction %.3f density_max %.2f fit s %.2f rms %.3f lit %.2f capture %s ms" % [stem,
 			float(r.stats.get("opaque_fraction", 1.0)), float(r.stats.get("density_max", 0.0)), float(r.stats.get("transmit_s", 0.0)),
 			float(r.stats.get("transmit_rms", 0.0)), float(r.stats.get("transmit_lit", 0.0)), str(r.stats.get("time_ms", {}))])
+		print("match: %s %s" % [stem, r.stats.get("match", {})])
 		if extra.get("harness_stats", false):
 			var err := ResourceSaver.save(r.mesh, out_dir.path_join(stem + ".res"))
 			if err != OK:
@@ -312,6 +318,7 @@ func _setup() -> void:
 	_sun = DirectionalLight3D.new()
 	_sun.shadow_enabled = true
 	_sun.directional_shadow_max_distance = 300.0
+	_sun.shadow_contact_shadows_allow = false
 	root.add_child(_sun)
 	_cam = Camera3D.new()
 	_cam.fov = 75.0

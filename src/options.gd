@@ -11,12 +11,17 @@ var frame_px := 128
 ## Metres per atlas texel (0 = use frame_px): frame_px follows the object's size (bake sphere diameter / texel_size,
 ## multiple of 4, 32..512), so small props get small atlases and big trees large ones.
 var texel_size := 0.0
+## Tiles shaped like the object's side view (a vertical cylinder around it) with the same pixel count, instead of the
+## bounding sphere's square: tall trees get finer texels and a tighter quad. Off: square tiles over the sphere.
+var fit_extent := true
 ## Hemi-octahedral (upper half only: trees, props on the ground) or full sphere.
 var hemi := true
 ## Alpha threshold for the cutout in the runtime shader.
 var alpha_scissor := 0.5
-## Texels the colour is grown past cutout edges (stops mip / filter bleed of the background).
-var dilate_px := 8
+## Multiplies the impostor's alpha before the cutout (runtime): > 1 fuller, < 1 thinner. Solved by auto_match unless set.
+var alpha_gain := 1.0
+## The same at 8x the match distance and beyond (blended by distance): keeps the crown's area as the mips get coarser.
+var alpha_gain_far := 1.0
 ## "basis" (portable GPU-compressed), "lossy" (WebP) or "none".
 var texture_compression := "basis"
 var lossy_quality := 0.85
@@ -47,7 +52,7 @@ var occlusion_extinction := 1.75
 ## light within 0.03 of the true visibility back-lit and 0.01-0.06 under it front-lit; the fixed extinction was up to
 ## 0.2 darker front-lit. Off: the extinction-based density.
 var transmit_fit := true
-## Global multiplier on the fitted density scale (1 = as fitted).
+## Multiplier on the fitted density scale (1 = as fitted; runtime). Solved by auto_match unless set.
 var transmit_scale := 1.0
 ## Voxels the self-shadow march starts toward the light (runtime, and the fit marches the same): the volume is
 ## blurred over about that much, so a leaf on the lit surface would shadow itself. 1.5: fitted visibility on the
@@ -97,6 +102,11 @@ var specular_gain := 1.65
 ## uniforms named backlight_color, roughness, specular (plus backlight_strength, scaling backlight_color, and
 ## backlight_from_albedo, back light = albedo * colour). Stored on the mesh, re-applied by apply_material.
 var match_material := true
+## Match coverage and brightness to the source mesh after the bake (Calibrate, about 2 s): solves alpha_gain, transmit_scale, back_face_mix,
+## occlusion_light_affect, occlusion_strength and albedo_tint, except those set explicitly (from_dict).
+var auto_match := true
+## Camera distance the match is made at (0 = begin_distance, or 60 m without one).
+var match_distance := 0.0
 ## Add the shadow-caster surface (per-pixel depth in shadow passes). The instance still needs
 ## cast_shadow on; without this surface an impostor casts nothing.
 var cast_shadows := false
@@ -119,6 +129,8 @@ var normal_spherify := 0.0
 ## Source Material -> Material drawn instead in the capture passes (e.g. a leaf variant with a lower
 ## alpha scissor). The normal pass takes its cutout from the replacement.
 var capture_materials := {}
+## Keys given to from_dict: the brightness match leaves them alone.
+var explicit := {}
 ## Runtime shader overrides (null = the package's impostor.gdshader / impostor_shadow.gdshader).
 ## Overrides #include "res://addons/_lib/impostor_bake/src/impostor.gdshaderinc" like the stock ones
 ## (the shadow one with #define SHADOW_CASTER first).
@@ -140,15 +152,16 @@ func frame_px_for(radius: float) -> int:
 
 
 ## Keys that only change the runtime material (re-applied by Baker.apply_material, no recapture).
-const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "roughness", "specular", "begin_distance", "fade_width", "occlusion_strength",
-	"occlusion_light_affect", "self_shadow_steps", "parallax_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "back_face_mix", "direct_specular", "match_material", "normal_lod_bias",
+const MATERIAL_KEYS: Array[String] = ["alpha_scissor", "alpha_gain", "alpha_gain_far", "roughness", "specular", "begin_distance", "fade_width", "occlusion_strength",
+	"occlusion_light_affect", "self_shadow_steps", "parallax_steps", "specular_spread", "specular_gain", "backlight", "backlight_color", "diffuse_burley", "back_face_mix", "direct_specular", "match_material", "normal_lod_bias", "transmit_scale", "occlusion_offset",
 	"albedo_tint", "shader", "shadow_shader", "shader_params"]
 
 
 static func from_dict(d: Dictionary) -> RefCounted:
 	var o = new()
 	for k in d:
-		if k in o:
+		if k in o and k != "explicit":
+			o.explicit[k] = true
 			var v = d[k]
 			if o.get(k) is Color and v is Array:
 				v = Color(v[0], v[1], v[2], v[3] if v.size() > 3 else 1.0)  # JSON colour
@@ -159,15 +172,15 @@ static func from_dict(d: Dictionary) -> RefCounted:
 
 
 func to_dict() -> Dictionary:
-	return {"frames": frames, "frame_px": frame_px, "texel_size": texel_size, "hemi": hemi, "alpha_scissor": alpha_scissor,
-		"dilate_px": dilate_px, "texture_compression": texture_compression, "roughness": roughness,
+	return {"frames": frames, "frame_px": frame_px, "texel_size": texel_size, "hemi": hemi, "alpha_scissor": alpha_scissor, "alpha_gain": alpha_gain, "alpha_gain_far": alpha_gain_far,
+		"fit_extent": fit_extent, "texture_compression": texture_compression, "roughness": roughness,
 		"specular": specular, "begin_distance": begin_distance, "fade_width": fade_width, "preserve_coverage": preserve_coverage,
 		"occlusion": occlusion, "occlusion_res": occlusion_res, "occlusion_dirs": occlusion_dirs,
 		"occlusion_extinction": occlusion_extinction, "transmit_fit": transmit_fit, "transmit_scale": transmit_scale,
 		"occlusion_offset": occlusion_offset, "occlusion_strength": occlusion_strength,
 		"occlusion_light_affect": occlusion_light_affect, "self_shadow_steps": self_shadow_steps, "parallax_steps": parallax_steps, "backlight": backlight, "backlight_color": backlight_color,
 		"diffuse_burley": diffuse_burley, "normal_lod_bias": normal_lod_bias, "back_face_mix": back_face_mix, "direct_specular": direct_specular, "specular_spread": specular_spread,
-		"specular_gain": specular_gain, "match_material": match_material,
+		"specular_gain": specular_gain, "match_material": match_material, "auto_match": auto_match, "match_distance": match_distance,
 		"cast_shadows": cast_shadows,
 		"albedo_tint": albedo_tint, "capture_supersample": capture_supersample, "capture_mip_bias": capture_mip_bias,
 		"normal_spherify": normal_spherify, "capture_materials": capture_materials, "shader": shader, "shadow_shader": shadow_shader,

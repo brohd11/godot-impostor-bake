@@ -49,5 +49,16 @@ static func view_basis(d: Vector3) -> Basis:
 	return Basis(x, y, d)
 
 
+## Half size (metres) of the plane captured for view direction d. extent = (horizontal radius, half height, tile half
+## width, tile half height) of the object, a vertical cylinder around the pivot (Capture.bounds); the tile grows (same
+## aspect) for views that show more than its height. extent.x <= 0: the bounding sphere. Mirrored in
+## impostor_octa.gdshaderinc (imp_frame_half).
+static func frame_half(d: Vector3, extent: Vector4, radius: float) -> Vector2:
+	if extent.x <= 0.0:
+		return Vector2(radius, radius)
+	var h := extent.y * sqrt(maxf(1.0 - d.y * d.y, 0.0)) + extent.x * absf(d.y)
+	return Vector2(extent.z, extent.w) * maxf(1.0, h / extent.w)
+
+
 static func frame_dir(fx: int, fy: int, n: int, hemi: bool) -> Vector3:
 	return decode(Vector2(fx, fy) / float(maxi(n - 1, 1)), hemi)

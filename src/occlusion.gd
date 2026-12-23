@@ -153,8 +153,8 @@ static func opaque_faces(parts: Array) -> Dictionary:
 
 ## Density scale s of a volume fitted to the object's real visibility, so its self-shadow matches the geometry:
 ## the runtime transmittance exp(-s * tau) (gl_volume_transmittance: `steps` midpoint taps of R toward the light,
-## from `offset` voxels along it, x sigma_max) against the capture. Capture.capture's normal atlas (orthographic,
-## alpha-tested frames; B = first-hit depth toward each frame camera, premultiplied by coverage) is a shadow map for
+## from `offset` voxels along it, x sigma_max) against the capture. Capture.capture's data atlas (orthographic,
+## alpha-tested frames; G = first-hit depth toward each frame camera, linear half floats premultiplied by coverage) is a shadow map for
 ## a light along every frame direction: a point is lit when it is that first hit (depth tolerance, 3x3 majority).
 ## FIT_POINTS area-proportional points on the opaque surface (faces: density_volume's "faces") x up to FIT_DIRS
 ## upper-hemisphere frames; least squares over s in 0.2..5. The geometry decays about exponentially (a gamma-law
@@ -164,12 +164,12 @@ const FIT_POINTS := 2000
 const FIT_DIRS := 40
 
 
-static func fit_density_scale(faces: Dictionary, vol: Dictionary, normal_img: Image, frames: int, frame_px: int, hemi: bool,
-		pivot: Vector3, radius: float, steps: int, offset: float) -> Dictionary:
+static func fit_density_scale(faces: Dictionary, vol: Dictionary, data_img: Image, frames: int, tile: Vector2i, hemi: bool,
+		pivot: Vector3, radius: float, steps: int, offset: float, extent := Vector4.ZERO) -> Dictionary:
 	var t0 := Time.get_ticks_msec()
 	var pos: PackedVector3Array = faces.get("pos", PackedVector3Array())
 	var wts: PackedFloat32Array = faces.get("weight", PackedFloat32Array())
-	if wts.is_empty() or normal_img == null or vol.is_empty() or steps <= 0:
+	if wts.is_empty() or data_img == null or vol.is_empty() or steps <= 0:
 		return {}
 	var cum := PackedFloat32Array()
 	cum.resize(wts.size())
@@ -199,20 +199,14 @@ static func fit_density_scale(faces: Dictionary, vol: Dictionary, normal_img: Im
 				dirs.append([fx, fy, d])
 	if dirs.is_empty():
 		return {}
-	var img := normal_img
-	if img.get_format() != Image.FORMAT_RGBA8:
-		img = img.duplicate()
-		img.convert(Image.FORMAT_RGBA8)
-	var data := img.get_data()
-	var aw := img.get_width()
+	var data := data_img.get_data()
+	var aw := data_img.get_width()
 	var vres: int = vol.res
 	var vbytes := PackedByteArray()
 	for s in vol.images:
 		vbytes.append_array((s as Image).get_data())
 	var sigma: float = vol.sigma_max
 	var start := offset * 2.0 * radius / vres
-	# depth tolerance (radius units): 2 texels or 3 quanta of the 8-bit depth (range 2), the larger
-	var tol := maxf(2.0 * 2.0 / frame_px, 3.0 * 2.0 / 255.0)
 	var taus := PackedFloat32Array()
 	var lit := PackedByteArray()
 	var stride := maxf(1.0, float(dirs.size()) / FIT_DIRS)
@@ -222,11 +216,13 @@ static func fit_density_scale(faces: Dictionary, vol: Dictionary, normal_img: Im
 		fi += stride
 		var d: Vector3 = e[2]
 		var b := Octa.view_basis(d)
-		var ox: int = e[0] * frame_px
-		var oy: int = e[1] * frame_px
+		var half := Octa.frame_half(d, extent, radius) / radius
+		var tol := maxf(2.0 * 2.0 * half.y / tile.y, 0.0235)  # depth tolerance (radius units): 2 texels, at least a card cluster
+		var ox: int = e[0] * tile.x
+		var oy: int = e[1] * tile.y
 		for q in pts:
-			var cx := int((q.dot(b.x) * 0.5 + 0.5) * frame_px)
-			var cy := int((-q.dot(b.y) * 0.5 + 0.5) * frame_px)
+			var cx := int((q.dot(b.x) / half.x * 0.5 + 0.5) * tile.x)
+			var cy := int((-q.dot(b.y) / half.y * 0.5 + 0.5) * tile.y)
 			var depth := q.dot(d)
 			var votes := 0
 			var total := 0
@@ -234,12 +230,12 @@ static func fit_density_scale(faces: Dictionary, vol: Dictionary, normal_img: Im
 				for dx in range(-1, 2):
 					var x := cx + dx
 					var y := cy + dy
-					if x < 0 or y < 0 or x >= frame_px or y >= frame_px:
+					if x < 0 or y < 0 or x >= tile.x or y >= tile.y:
 						continue
 					total += 1
-					var o := ((oy + y) * aw + ox + x) * 4
-					var a := data[o + 3]
-					if a < 128 or depth >= (float(data[o + 2]) / a) * 2.0 - 1.0 - tol:
+					var o := ((oy + y) * aw + ox + x) * 8
+					var a := data.decode_half(o + 6)
+					if a < 0.5 or depth >= data.decode_half(o + 2) / a * 2.0 - 1.0 - tol:
 						votes += 1  # nothing drawn in front there
 			lit.append(1 if votes * 2 > total else 0)
 			taus.append(_march_tau(vbytes, vres, q * radius + d * start, d, radius, steps) * sigma)

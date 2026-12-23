@@ -44,3 +44,14 @@ mat3 imp_view_basis(vec3 d) {
 	vec3 y = cross(d, x);
 	return mat3(x, y, d);
 }
+
+// Half size (metres) of what view direction d shows of an object of extent (horizontal radius, half height, ...),
+// a vertical cylinder around the pivot: the tight quad. extent.x <= 0: the bounding sphere.
+vec2 imp_view_half(vec3 d, vec4 extent, float radius) {
+	return extent.x > 0.0 ? vec2(extent.x, extent.y * sqrt(max(1.0 - d.y * d.y, 0.0)) + extent.x * abs(d.y)) : vec2(radius);
+}
+
+// Half size (metres) of the plane captured in the tile of view direction d (Octa.frame_half).
+vec2 imp_frame_half(vec3 d, vec4 extent, float radius) {
+	return extent.x > 0.0 ? extent.zw * max(1.0, imp_view_half(d, extent, radius).y / extent.w) : vec2(radius);
+}

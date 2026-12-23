@@ -2,9 +2,11 @@ extends RefCounted
 #! namespace ImpostorBake class Capture
 ## Renders every octahedral view of a group of parts at once: frames x frames small SubViewports
 ## share one World3D, each with an orthographic camera on its frame direction, so a pass costs a
-## single rendered frame. Pass 1 = colour, pass 2 = normal in the frame's view space (RG, octahedral:
-## card foliage keeps normals facing away from the camera) + depth toward the frame camera (B, pivot-relative, radius units mapped to 0..1),
-## pass 3 = translucency (R: back-light strength relative to the impostor's backlight colour).
+## single rendered frame. Pass 1 = colour, pass 2 = normal in the frame's view space (xyz * 0.5 + 0.5),
+## pass 3 = translucency (R: back-light strength relative to the impostor's backlight colour) + depth toward the
+## frame camera (G, pivot-relative, radius units mapped to 0..1), pass 4 = surface response.
+## The viewports render linear half floats: MSAA and supersampling average the true values, premultiplied by coverage.
+## Nothing is encoded (sRGB, octahedral) before Postprocess has divided the coverage out.
 ## Materials using capture_hook.gdshaderinc are drawn through their own shader in every pass (exact
 ## cutout, normals, back light). Shader materials without it are hooked automatically when their code allows
 ## (auto_hook_shader: a capture-only copy with the hook inserted). Others: pass 1 renders the real material under white ambient with a linear
@@ -27,7 +29,7 @@ uniform float base_alpha = 1.0;
 uniform bool use_vertex_alpha = false;
 uniform vec3 uv1_scale = vec3(1.0);
 uniform vec3 uv1_offset = vec3(0.0);
-// 0 = view-space normal xy + depth, 1 = translucency (grey), 2 = surface response (AO 1: the albedo pass already
+// 0 = view-space normal, 1 = translucency + depth, 2 = surface response (AO 1: the albedo pass already
 // has the material's AO, since it renders the real material under white ambient; roughness / specular unknown: 0)
 uniform int mode = 0;
 uniform vec3 pivot = vec3(0.0);
@@ -36,16 +38,6 @@ uniform float translucency = 1.0;
 // Cutout (card) surfaces: bend normals toward "out of the crown" (0..1), both faces alike, so crossed
 // cards shade like a crown instead of noise (card shaders often do this in their own vertex()).
 uniform float spherify = 0.0;
-vec3 to_linear(vec3 c) {
-	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
-}
-// Octahedral normal encoding (full sphere in two channels: card foliage shows normals facing away too).
-vec2 oct_enc(vec3 n) {
-	n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
-	vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-	vec2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * s;
-	return e * 0.5 + 0.5;
-}
 void vertex() {
 	UV = UV * uv1_scale.xy + uv1_offset.xy;
 	if (use_cutout && spherify > 0.0) {
@@ -64,20 +56,19 @@ void fragment() {
 		}
 	}
 	// The capture world's origin is the prefab root, so world space == object space.
-	// Output bytes are sRGB-encoded: values are pre-linearized so the stored bytes are exact.
 	vec3 p = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	vec3 n = normalize(NORMAL);  // view space: the frame basis (Octa.view_basis)
 	if (use_cutout && spherify > 0.0 && !FRONT_FACING) {
 		n = -n;  // Godot flips back-face normals; a bent card keeps the crown normal on both sides
 	}
 	float depth = dot(p - pivot, INV_VIEW_MATRIX[2].xyz) / radius;  // + toward the camera
-	vec3 v = vec3(oct_enc(n), clamp(depth * 0.5 + 0.5, 0.0, 1.0));
+	vec3 v = n * 0.5 + 0.5;
 	if (mode == 1) {
-		v = vec3(translucency);
+		v = vec3(translucency, clamp(depth * 0.5 + 0.5, 0.0, 1.0), 0.0);
 	} else if (mode == 2) {
 		v = vec3(1.0, 0.0, 0.0);
 	}
-	ALBEDO = to_linear(v);
+	ALBEDO = v;
 }
 """
 
@@ -88,17 +79,18 @@ void fragment() {
 ## resolve, so the coverage-premultiplied colour stays exact), mip_bias: float
 ## (viewport texture mipmap bias), materials: {source Material: capture Material}, normal_spherify: 0..1,
 ## backlight: sRGB Color the runtime uses (translucency 1 = that strength; black = every texel 1)}.
-## Returns {albedo: Image, normal: Image (view-space normal xy, depth), translucency: Image (R) (RGBA8 atlases),
-## volume: Dictionary? (Occlusion.density_volume), hooked: int (surfaces captured through their shader), pivot, radius}
+## tile: pixels per view. extent: Capture.bounds().extent matched to the tile (fit_tile), or ZERO for the bounding sphere.
+## Returns {albedo: Image, normal: Image, data: Image (translucency, depth) (linear RGBAH atlases, premultiplied by
+## coverage: see Postprocess), volume: Dictionary? (Occlusion.density_volume), hooked: int (surfaces captured
+## through their shader), pivot, radius}
 ## or {error}.
-static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ := {}, cap := {}) -> Dictionary:
+static func capture(parts: Array, frames: int, tile: Vector2i, hemi: bool, occ := {}, cap := {}, extent := Vector4.ZERO) -> Dictionary:
 	if DisplayServer.get_name() == "headless":
 		return {"error": "no renderer (headless)"}
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree == null or parts.is_empty():
 		return {"error": "no SceneTree or no parts"}
-	# Supersampling through Viewport.scaling_3d_scale (max 2): averaging the sRGB bytes on the CPU would
-	# darken partly covered texels (Dilate un-premultiplies in linear space).
+	# Supersampling through Viewport.scaling_3d_scale (max 2).
 	var ss := clampi(int(cap.get("supersample", 1)), 1, 2)
 	var mip_bias := clampf(float(cap.get("mip_bias", 0.0)), -2.0, 2.0)
 	var swaps: Dictionary = cap.get("materials", {})
@@ -122,7 +114,8 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 	for fy in frames:
 		for fx in frames:
 			var vp := SubViewport.new()
-			vp.size = Vector2i(frame_px, frame_px)
+			vp.size = tile
+			vp.use_hdr_2d = true  # linear RGBA16F output
 			if ss > 1:
 				vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
 				vp.scaling_3d_scale = float(ss)
@@ -135,10 +128,11 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 			vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 			var cam := Camera3D.new()
 			cam.projection = Camera3D.PROJECTION_ORTHOGONAL
-			cam.size = radius * 2.0
+			cam.keep_aspect = Camera3D.KEEP_HEIGHT
 			cam.near = radius * 0.5
 			cam.far = radius * 4.0
 			var d := Octa.frame_dir(fx, fy, frames, hemi)
+			cam.size = Octa.frame_half(d, extent, radius).y * 2.0
 			cam.transform = Transform3D(Octa.view_basis(d), pivot + d * radius * 2.0)
 			vp.add_child(cam)
 			holder.add_child(vp)
@@ -211,39 +205,38 @@ static func capture(parts: Array, frames: int, frame_px: int, hemi: bool, occ :=
 				overrides[src] = m
 		sources.append(list)
 		mi.material_override = null
-	var albedo := await _run_pass(instances, sources, hooked, overrides, 1, frames, frame_px, views)
-	var normal := await _run_pass(instances, sources, hooked, overrides, 2, frames, frame_px, views)
-	var translucency := await _run_pass(instances, sources, hooked, overrides, 3, frames, frame_px, views)
-	var ao_img := await _run_pass(instances, sources, hooked, overrides, 4, frames, frame_px, views) if not hooked.is_empty() else null
+	var albedo := await _run_pass(instances, sources, hooked, overrides, 1, frames, tile, views)
+	var normal := await _run_pass(instances, sources, hooked, overrides, 2, frames, tile, views)
+	var data := await _run_pass(instances, sources, hooked, overrides, 3, frames, tile, views)
+	var ao_img := await _run_pass(instances, sources, hooked, overrides, 4, frames, tile, views) if not hooked.is_empty() else null
 	var volume := {}
 	if not occ.is_empty():
 		volume = Occlusion.density_volume(parts, pivot, radius, int(occ.get("res", 32)), int(occ.get("dirs", 32)), float(occ.get("extinction", 1.0)))
 	tree.root.remove_child(holder)
 	holder.free()
 	_restore_wind(calm)
-	# The normal atlas keeps its own coverage here (needed to un-premultiply it); the baker puts the
-	# translucency into its alpha afterwards (copy_alpha).
-	return {"albedo": albedo, "normal": normal, "translucency": translucency, "volume": volume,
+	return {"albedo": albedo, "normal": normal, "data": data, "volume": volume,
 		"hooked": hooked.size(), "auto_hooked": auto_hooked, "surface": _mean_surface(ao_img), "pivot": pivot, "radius": radius}
 
 
-## Coverage-weighted means of the surface-response pass (premultiplied by MSAA coverage over a transparent
-## background): the 1x1 mip holds mean colour and mean alpha. {ao, roughness, specular}; ao only (1) without the pass.
+## Coverage-weighted means of the surface-response pass (linear, premultiplied by coverage): the 1x1 mip holds the mean
+## premultiplied value and the mean coverage. {ao, roughness, specular}; ao only (1) without the pass.
 ## Roughness / specular are left out when the pass covered no hooked surface (unhooked ones write 0 there).
 static func _mean_surface(img: Image) -> Dictionary:
 	if img == null:
 		return {"ao": 1.0}
 	var m := img.duplicate() as Image
+	m.convert(Image.FORMAT_RGBAF)  # the mean of a sparse atlas is small
 	m.generate_mipmaps()
 	var c := m.get_mipmap_offset(m.get_mipmap_count())
 	var d := m.get_data()
-	var a := float(d[c + 3])
-	if a <= 0.0:
+	var a := d.decode_float(c + 12)
+	if a <= 1e-6:
 		return {"ao": 1.0}
-	var out := {"ao": clampf(d[c] / a, 0.0, 1.0)}
-	if d[c + 1] > 0:
-		out["roughness"] = clampf(d[c + 1] / a, 0.0, 1.0)
-		out["specular"] = clampf(d[c + 2] / a, 0.0, 1.0)
+	var out := {"ao": clampf(d.decode_float(c) / a, 0.0, 1.0)}
+	if d.decode_float(c + 4) / a > 0.002:
+		out["roughness"] = clampf(d.decode_float(c + 4) / a, 0.0, 1.0)
+		out["specular"] = clampf(d.decode_float(c + 8) / a, 0.0, 1.0)
 	return out
 
 
@@ -414,9 +407,9 @@ static func shader_diffuse_burley(code: String) -> bool:
 	return false
 
 
-## Pass `mode` (1 colour, 2 normal + depth, 3 translucency) over every instance.
+## Pass `mode` (1 colour, 2 normal, 3 translucency + depth, 4 surface) over every instance.
 static func _run_pass(instances: Array[MeshInstance3D], sources: Array, hooked: Dictionary, overrides: Dictionary,
-		mode: int, frames: int, frame_px: int, views: Array[SubViewport]) -> Image:
+		mode: int, frames: int, tile: Vector2i, views: Array[SubViewport]) -> Image:
 	for h: ShaderMaterial in hooked.values():
 		h.set_shader_parameter("impostor_capture_mode", mode)
 	for m: ShaderMaterial in overrides.values():
@@ -431,7 +424,7 @@ static func _run_pass(instances: Array[MeshInstance3D], sources: Array, hooked: 
 				mi.set_surface_override_material(s, hooked[src])
 			else:
 				mi.set_surface_override_material(s, src if mode == 1 else overrides[src])
-	return await _pass(views, frames, frame_px)
+	return await _pass(views, frames, tile)
 
 
 const WIND_GLOBAL := &"wind_strength"
@@ -488,6 +481,13 @@ static func _normal_material(sh: Shader, src: Material) -> ShaderMaterial:
 ## Tight bounding sphere [centre, radius] from the actual vertices (mesh AABBs can be loose):
 ## centre of the vertex AABB, radius to the farthest vertex.
 static func bounding_sphere(parts: Array) -> Array:
+	var b := bounds(parts)
+	return [b.pivot, b.radius]
+
+
+## {pivot, radius} (bounding_sphere) and size: Vector2(horizontal radius around the vertical axis through the pivot,
+## half height), both with a 2% margin so that a tile's border stays empty.
+static func bounds(parts: Array) -> Dictionary:
 	var pts := PackedVector3Array()
 	if ClassDB.class_exists("GeomNative"):
 		pts = ClassDB.instantiate("GeomNative").collect_triangles(parts).vertices
@@ -497,7 +497,7 @@ static func bounding_sphere(parts: Array) -> Array:
 			for v in (p.mesh as Mesh).get_faces():
 				pts.append(xf * v)
 	if pts.is_empty():
-		return [Vector3.ZERO, 1.0]
+		return {"pivot": Vector3.ZERO, "radius": 1.0, "size": Vector2.ONE}
 	var lo := pts[0]
 	var hi := pts[0]
 	for v in pts:
@@ -505,27 +505,37 @@ static func bounding_sphere(parts: Array) -> Array:
 		hi = hi.max(v)
 	var c := (lo + hi) * 0.5
 	var r2 := 0.0
+	var h2 := 0.0
 	for v in pts:
-		r2 = maxf(r2, c.distance_squared_to(v))
-	return [c, sqrt(r2) * 1.01]
+		var d := v - c
+		r2 = maxf(r2, d.length_squared())
+		h2 = maxf(h2, d.x * d.x + d.z * d.z)
+	var r := maxf(sqrt(r2) * 1.01, 1e-3)
+	return {"pivot": c, "radius": r, "size": Vector2(maxf(sqrt(h2) * 1.02, r * 0.02), maxf((hi.y - lo.y) * 0.51, r * 0.02))}
 
 
-static func _pass(views: Array[SubViewport], frames: int, frame_px: int) -> Image:
+const MAX_ATLAS := 12288
+
+## Tile for an object of `size` (bounds) with the pixel count of a px x px tile: {tile: Vector2i (multiples of 8),
+## extent: Vector4 (Octa.frame_half)}. The tile has the aspect of the object's side view, its texels stay square. Flat
+## objects keep a taller tile, since views from above show their width in both axes.
+static func fit_tile(size: Vector2, px: int, frames: int) -> Dictionary:
+	var half := Vector2(size.x, maxf(size.y, size.x * 0.75))
+	var k := px / sqrt(half.x * half.y)
+	k = minf(k, MAX_ATLAS / (frames * maxf(half.x, half.y)))
+	var tile := Vector2i(maxi(int(half.x * k / 8.0 + 0.5), 1), maxi(int(half.y * k / 8.0 + 0.5), 1)) * 8
+	# rounding changed the aspect: widen the captured plane to match, so nothing is cut off
+	var m := maxf(half.x / tile.x, half.y / tile.y)
+	return {"tile": tile, "extent": Vector4(size.x, size.y, tile.x * m, tile.y * m)}
+
+
+static func _pass(views: Array[SubViewport], frames: int, tile: Vector2i) -> Image:
 	await RenderingServer.frame_post_draw
 	await RenderingServer.frame_post_draw
-	var atlas := Image.create_empty(frames * frame_px, frames * frame_px, false, Image.FORMAT_RGBA8)
+	var atlas := Image.create_empty(frames * tile.x, frames * tile.y, false, Image.FORMAT_RGBAH)
 	for i in views.size():
 		var img := views[i].get_texture().get_image()
-		if img.get_format() != Image.FORMAT_RGBA8:
-			img.convert(Image.FORMAT_RGBA8)
-		atlas.blit_rect(img, Rect2i(0, 0, frame_px, frame_px), Vector2i(i % frames, i / frames) * frame_px)
+		if img.get_format() != Image.FORMAT_RGBAH:
+			img.convert(Image.FORMAT_RGBAH)
+		atlas.blit_rect(img, Rect2i(Vector2i.ZERO, tile), Vector2i(i % frames, i / frames) * tile)
 	return atlas
-
-
-## Copies src channel `from` (3 = alpha, 0 = red) into dst alpha.
-static func copy_alpha(src: Image, dst: Image, from := 3) -> void:
-	var s := src.get_data()
-	var d := dst.get_data()
-	for i in range(3, s.size(), 4):
-		d[i] = s[i - 3 + from]
-	dst.set_data(dst.get_width(), dst.get_height(), false, Image.FORMAT_RGBA8, d)

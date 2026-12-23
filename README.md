@@ -15,10 +15,11 @@ if r.ok():
 ## How it works
 - **Capture** (`capture.gd`): `frames × frames` small SubViewports share one World3D. Each has an orthographic camera on a hemi-octahedral (or full-sphere) direction, so every view renders in the same frame.
   - Pass 1 uses the real materials under white ambient with a linear tonemap (colour = albedo, cutouts kept).
-  - Pass 2 writes the normal in each frame's view space (RG) and the depth toward the frame camera (B), with the source's alpha cutout for `BaseMaterial3D`.
-  - Pass 3 writes self-occlusion: `occlusion.gd` turns triangle area into a porous density grid over the bake sphere, takes mean transmittance toward the sky (native `GeomNative.occlusion_field`, coarse GDScript fallback), and samples it at each visible point. It's stored in the normal atlas alpha, so the normal atlas is RG normal, B depth, A occlusion in one Basis texture.
-  - The bounding sphere is fitted to the vertices.
-- **Dilate** (GPU): captures are MSAA-resolved over a transparent background, so partly covered texels hold colour × coverage. Thin geometry (twigs, needles) is mostly such texels, so they're un-premultiplied first; without that, bare trees bake almost black. Colour then grows past cutout edges. **Coverage-preserving mipmaps** stop distant impostors turning into solid blobs.
+  - Pass 2 writes the normal in each frame's view space, pass 3 translucency and depth toward the frame camera, with the source's alpha cutout. The viewports are linear half floats and hold the raw values, premultiplied by coverage: MSAA averages the true vectors and depths, and nothing is encoded until coverage is divided out. (Averaging sRGB or octahedral-encoded values tilts normals by several degrees and moves depth.)
+  - `occlusion.gd` builds the self-shadow volume from triangle area, and `fit_density_scale` fits its density to the capture's own depth.
+  - **Tiles fit the object** (`fit_extent`): a vertical cylinder around it (`extent`: horizontal radius, half height, tile half size), not the bounding sphere. Tiles are `tile_px` (not square) with the pixel count of `frame_px²`, so trees get finer texels and a tighter quad. `Octa.frame_half` / `imp_frame_half` give a view's half size: anything reading the atlas must use them. `extent` = 0 (older bakes): the sphere.
+- **Postprocess** (`postprocess.gd`, GPU, local RenderingDevice): un-premultiplies, fills each tile's empty texels from its nearest covered one, then builds mips per tile: linear colour weighted by alpha, normals averaged as vectors, coverage preserved per view (so distant impostors don't turn into solid blobs). Normal atlas: RG octahedral normal, B depth, A translucency.
+- **Brightness match** (`calibrate.gd`, `auto_match`): renders mesh and impostor at the switch distance under 9 suns and sky only, and solves `alpha_gain` / `alpha_gain_far` (coverage at the switch, and the same crown area at 8x the distance), then `transmit_scale`, `back_face_mix`, `occlusion_light_affect`, `occlusion_strength` and `albedo_tint` (clamped to 0.8-1.25, with a warning past that). Stored in the mesh meta `impostor_match`. Options given explicitly always win.
 - **Shader** (`impostor.gdshaderinc`, included by `impostor.gdshader` and `impostor_shadow.gdshader`): rebuilds a camera-facing quad in object space and blends the three nearest views. Each view is sampled by projecting onto its capture plane.
   - The visible quad sits at the front of the sphere, scaled back to its true projected size.
   - **Per-pixel shadows.** Baked depth gives each texel its real 3D point.
@@ -26,6 +27,7 @@ if r.ok():
     - Casting (`cast_shadows` option): a second mesh surface, `impostor_shadow.gdshader`, draws only in shadow (orthographic) passes. It faces the light and writes the point to `DEPTH`, so the shadow map holds the crown's volume.
     - Each surface collapses in the other kind of pass. The caster is a separate shader because writing `DEPTH` disables early depth rejection: in the main pass that cost 3–4 ms in the 5× forest.
     - The `begin_distance` collapse uses `MAIN_CAM_INV_VIEW_MATRIX`, so impostors closer than the switch cast nothing and there are no double shadows.
+  - **Sway hook**: a shader override that defines `IMPOSTOR_SWAY(point, model)` before including `impostor.gdshaderinc` leans the impostor with the project's wind. The quad has one row, so a curved bend draws as a slant.
   - `begin_distance` gives each instance an exact switch distance inside a MultiMesh.
   - **Cross-fade** (`fade_width`, metres before `begin_distance`; 0 = hard switch): the impostor dithers in while the mesh dithers out with the exact complement of the same screen-space pattern, so every pixel is one or the other: no holes, no double coverage, no blending. The mesh side is `impostor_fade.gdshaderinc`: `IMPOSTOR_FADE_VERTEX(VERTEX)` last in `vertex()`, `IMPOSTOR_FADE_FRAGMENT(FRAGCOORD.xy)` in `fragment()`, with the `impostor_fade` instance uniform set to (switch distance, width) on the mesh LOD nodes (ChunkSys does this when `impostors.fade_width` is set). Both sides measure each tree from its instance origin to the main camera, so mesh trees also end exactly at the switch, even inside a MultiMesh measured to its group centre.
   - Lighting stays live (sun, sky, SDFGI, time of day); only lighting-independent terms are baked. `light()` reproduces Godot's own per-light terms for the source material, so the impostor answers the sun like the mesh at every angle:
@@ -43,21 +45,22 @@ if r.ok():
 
 ## Requirements and caveats
 - `Baker.bake` is a coroutine and needs a renderer (editor or windowed run). Bake with Forward+ or Mobile; Compatibility capture colours are off (a warning is added).
-- No depth parallax yet: parts far off the billboard plane shift slightly between blended views at low angles.
+- **Turn off `shadow_contact_shadows_allow` on the sun** when the project enables contact shadows (Godot's default allows them per light). With the sun behind a tree their screen-space ray runs behind the impostor's flat quad and hits it: about 80% of the back light goes, and no shader setting brings it back.
 - With `cast_shadows` on, the impostor also receives its own shadow-map shadow; lower `occlusion_light_affect` (about 0.5) then.
-- Measure with `test_impostor_lit.gd` and `"harness_sweep": true`: a 12-angle sun sweep, measured by compositing over black and white, so anti-aliased edges don't mix in the sky (that bias made earlier impostors look about 25% too dark). On crossed-card oaks at 30 m every angle is within 0.86–1.13 of the mesh, with hue matched. The worst case is high sun (the march through the whole crown is slightly too dark).
+- Measure with `test_impostor_lit.gd` and `"harness_sweep": true`: a 12-angle sun sweep, measured by compositing over black and white, so anti-aliased edges don't mix in the sky (that bias made earlier impostors look about 25% too dark). Run it at 1080p: coverage reads lower at 720p. At a 50 m switch, four oaks, a pine, a post oak and a VOL3 oak are within 0.79-1.08 of the mesh at every angle, coverage 0.98-1.00.
 - Alpha-tested source meshes thin out at a distance (far mips average the alpha below the cutout), so at the switch distance the mesh can show far less foliage than its impostor. Fix that on the mesh side (alpha mip scaling / coverage-preserving mips).
 - Use an odd `frames` (default 13): only then is a view captured straight down. With 12, top views blend three views 6° off
   vertical, which smears trunk and branches into a bright streak (crowns read as donuts from above).
-- Top views are low resolution: every frame fits the whole object, so a tall tree's crown seen from above fills only a fraction of
-  the frame (about 25 of 128 px for the oaks).
 - Bake from the LOD the impostor replaces (ChunkSys `source_lod: "switch"`): reduced LODs are often much sparser than LOD0, and an LOD0 impostor reads denser at the swap.
 
 ## Test
+`godot --path . --script res://addons/_lib/impostor_bake/_export_ignore/test/test_impostor_encoding.gd`
+checks normals and depth in the atlases against the truth (sphere, random cards); exits 1 past its limits.
+
 `godot --path . --script res://addons/_lib/impostor_bake/_export_ignore/test/test_impostor.gd -- <prefab.tscn> [out_dir] [options json]`
 writes the atlases, `impostor.res` and `sheet.png` (source on the left, impostor on the right, same camera, 8 views).
 
-`godot --path . --resolution 1280x720 --script res://addons/_lib/impostor_bake/_export_ignore/test/test_impostor_lit.gd -- [out_dir] [options json] [prefab.tscn ...]`
+`godot --path . --resolution 1920x1080 --script res://addons/_lib/impostor_bake/_export_ignore/test/test_impostor_lit.gd -- [out_dir] [options json] [prefab.tscn ...]`
 lit A/B under a stream_test-like sky. It shows the prefab (with its LOD switching) and its impostor at 90 m under high sun, back light and sky only, and prints the mean-luminance and coverage ratios plus `lit_sheet.png`.
 
 ## License
